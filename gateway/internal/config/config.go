@@ -9,6 +9,10 @@ import (
 	"os"
 )
 
+// CaptiveDNSPort is where the captive resolver, which answers clients that
+// are not logged in, listens on the LAN address.
+const CaptiveDNSPort = 5300
+
 // Config is the gateway configuration, read from a JSON file.
 type Config struct {
 	WANInterface   string   `json:"wan_interface"`
@@ -18,6 +22,7 @@ type Config struct {
 	DHCPEnd        string   `json:"dhcp_end"`
 	DHCPLease      string   `json:"dhcp_lease"` // dnsmasq lease time (e.g. 12h)
 	DNSUpstream    []string `json:"dns_upstream"`
+	WalledGarden   []string `json:"walled_garden"` // domains clients can resolve before logging in
 	DataDir        string   `json:"data_dir"`
 	BlockTethering bool     `json:"block_tethering"`
 

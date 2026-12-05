@@ -25,6 +25,7 @@ cat > /etc/netaccess/gateway.json <<EOF
   "lan_address": "10.10.0.1/24",
   "dhcp_start": "10.10.0.100",
   "dhcp_end": "10.10.0.200",
+  "walled_garden": ["wikipedia.org"],
   "block_tethering": true
 }
 EOF
@@ -41,10 +42,27 @@ client ip route | grep -q "default via 10.10.0.1" || fail "no default route via 
 grep -q "^nameserver 10.10.0.1$" /etc/netns/client/resolv.conf || fail "DHCP did not give the gateway as DNS server"
 pass "DHCP gave $client_ip, router and DNS 10.10.0.1"
 
-client getent hosts example.com >/dev/null || fail "DNS lookup failed"
-# dnsmasq answers version.bind; a real 8.8.8.8 would not say "dnsmasq".
-client dig +short @8.8.8.8 version.bind chaos txt | grep -q dnsmasq || fail "DNS to 8.8.8.8 was not redirected"
-pass "DNS to an outside server is answered by the gateway"
+# DNS before login: the captive resolver answers, even when asked through 8.8.8.8.
+answer=$(client dig +noall +answer @8.8.8.8 example.com A)
+read -r _ ttl _ _ ip <<<"$answer" || true # "example.com. 1 IN A 10.10.0.1"
+[[ $ip == 10.10.0.1 && $ttl -le 1 ]] || fail "(a) example.com before login: '$answer'"
+pass "(a) example.com resolves to the portal 10.10.0.1 (TTL $ttl), even through 8.8.8.8"
+
+# Watch the WAN to see which queries reach the upstream servers.
+tcpdump -i eth0 -n -l port 53 >/tmp/wan-dns.txt 2>/dev/null &
+tcpdump_pid=$!
+sleep 1
+garden=$(client dig +short www.wikipedia.org A | grep -E '^[0-9.]+$' | head -1 || true)
+[[ -n $garden && $garden != 10.10.0.1 ]] || fail "(b) walled garden www.wikipedia.org: '$garden'"
+pass "(b) walled garden www.wikipedia.org resolves to its real address $garden"
+
+label="tunnel$RANDOM$RANDOM"
+client dig @10.10.0.1 "$label.example.com" TXT | grep -q "status: NOERROR" || fail "(c) no answer to the TXT query"
+sleep 1
+kill "$tcpdump_pid"; wait "$tcpdump_pid" 2>/dev/null || true
+grep -q wikipedia /tmp/wan-dns.txt || fail "(c) the WAN capture did not see the walled garden query"
+grep -q "$label" /tmp/wan-dns.txt && fail "(c) the TXT query for $label.example.com reached the upstream servers"
+pass "(c) the TXT query for $label.example.com was answered locally and never left through the WAN"
 
 # Before login
 for url in http://connectivitycheck.gstatic.com/generate_204 \
@@ -54,8 +72,30 @@ for url in http://connectivitycheck.gstatic.com/generate_204 \
   [[ $got == "302 http://10.10.0.1/" ]] || fail "$url before login: '$got'"
 done
 pass "Android, Apple and Windows checks are redirected to the portal"
+start=$(date +%s%N)
 client curl -s -m 5 -o /dev/null https://example.com && fail "HTTPS works before login"
-pass "HTTPS is refused before login"
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+(( elapsed_ms < 2000 )) || fail "HTTPS before login took $elapsed_ms ms to fail; it should be refused at once"
+pass "HTTPS is refused at once before login ($elapsed_ms ms)"
+
+# (d) 200 queries sent at once over one UDP socket. The limit is 10/s per
+# client after a burst of 50, so most must be dropped.
+sleep 6 # let the earlier queries' tokens refill
+cat >/tmp/burst.sh <<'EOF'
+exec 3<>/dev/udp/10.10.0.1/53
+for _ in {1..200}; do
+  # Query for xburstx.example.com, type A
+  printf '\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07xburstx\x07example\x03com\x00\x00\x01\x00\x01' >&3
+done
+# Each answer repeats the question once.
+timeout 2 cat <&3 | grep -ao xburstx | wc -l
+EOF
+answered=$(client bash /tmp/burst.sh)
+(( answered > 0 && answered <= 100 )) || fail "(d) $answered of 200 queries in a burst were answered"
+pass "(d) burst of 200 queries: $answered answered, $((200 - answered)) dropped"
+sleep 6
+client dig +short +tries=1 +timeout=2 @10.10.0.1 example.com | grep -qx 10.10.0.1 || fail "(d) DNS did not recover after the burst"
+pass "(d) DNS answers again once the burst is over"
 
 # Login
 code=$(netaccess-gateway tickets create -minutes 1 -down 1000 -up 500)
@@ -65,6 +105,10 @@ got=$(client curl -s -o /dev/null -w '%{http_code}' -d "code=${code,,}" http://1
 login_at=$(date +%s)
 client curl -s http://10.10.0.1/ | grep -q "Ou konekte" || fail "status page does not show the session"
 pass "login with ticket $code (typed in lower case)"
+
+real=$(client dig +short example.com A | grep -E '^[0-9.]+$' | head -1 || true)
+[[ -n $real && $real != 10.10.0.1 ]] || fail "(e) example.com after login: '$real'"
+pass "(e) after login example.com resolves to its real address $real"
 
 got=$(probe http://connectivitycheck.gstatic.com/generate_204)
 [[ $got == "204 " ]] || fail "Android check after login: '$got'"

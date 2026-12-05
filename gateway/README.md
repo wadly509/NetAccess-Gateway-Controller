@@ -5,8 +5,11 @@ Vèsyon sa a (MVP) mache poukont li, san Controller: tikè yo kreye epi kenbe lo
 
 ## Sa l fè
 
-- **DHCP/DNS**: li ekri konfig dnsmasq la epi li lanse l. Tout demann DNS (menm sa ki ale sou 8.8.8.8) voye sou dnsmasq gateway la.
-- **Captive portal**: tout trafik HTTP (pò 80) yon aparèy ki poko konekte voye sou paj portal la.
+- **DHCP/DNS**: de dnsmasq. Tout demann DNS (menm sa ki ale sou 8.8.8.8) voye sou youn nan de rezolvè sa yo, selon kliyan an konekte oswa non:
+  - **Rezolvè nòmal** (pò 53, ak DHCP): pou kliyan ki konekte.
+  - **Rezolvè captive** (pò 5300): pou kliyan ki poko konekte. Li reponn tout non ak `10.10.0.1` (TTL 1 s), epi l pa voye okenn demann nan upstream, eksepte domèn ki nan `walled_garden`. Kidonk yon tinèl DNS (iodine, elatriye) pa ka rive jwenn sèvè l.
+  - **Limit vitès DNS**: chak IP ki poko konekte gen dwa 10 demann/s, apre yon rafal 50. Rès yo jete.
+- **Captive portal**: tout trafik HTTP (pò 80) yon aparèy ki poko konekte rive sou portal la, swa paske DNS la bay adrès gateway la, swa atravè yon redireksyon nftables.
   Tès koneksyon Android (`generate_204`), iOS (`hotspot-detect.html`) ak Windows (`connecttest.txt`) resevwa yon redireksyon 302, kidonk telefòn nan louvri portal la poukont li.
   HTTPS (443) refize touswit (TCP reset) pou telefòn nan pa rete ap tann.
 - **Tikè**: kòd 8 karaktè. Tan an kòmanse depi premye koneksyon an. Gen limit done (MB) ak limit vitès desann/monte si w vle.
@@ -24,7 +27,14 @@ make build  # bin/netaccess-gateway-linux (ARCH=arm64 pa defo sou Apple Silicon,
 make e2e    # tès konplè nan yon konteynè Debian 13 (bezwen Docker/Colima ak entènèt)
 ```
 
-`make e2e` teste tout bagay ansanm: DHCP, redireksyon DNS, redireksyon tès captive, login, entènèt apre login, blokaj TTL, limit vitès, kontaj done ak ekspirasyon tikè. Li pran apeprè 2 minit.
+`make e2e` teste tout bagay ansanm:
+- DHCP;
+- rezolvè captive: tout non bay `10.10.0.1`, walled garden la mache, yon demann TXT pa janm soti sou WAN an, yon rafal demann jete;
+- redireksyon tès captive yo;
+- login, DNS ak entènèt apre login;
+- blokaj TTL, limit vitès, kontaj done ak ekspirasyon tikè.
+
+Li pran apeprè 2 minit e mezi.
 
 ## Enstalasyon sou VM Debian 13 (UTM)
 
@@ -58,7 +68,9 @@ sudo netaccess-gateway tickets list
 
 ## Limit nou konnen
 
-- **Tinèl DNS**: yon aparèy ki poko konekte ka toujou voye demann DNS atravè dnsmasq (tankou iodine). Pou ralanti sa, nou ka limite kantite demann DNS pou aparèy ki poko konekte.
+- **Walled garden la se DNS sèlman**: yon domèn nan `walled_garden` bay vrè IP li, men firewall la poko kite kliyan ki poko konekte yo konekte sou IP sa a. Pou sa, dnsmasq ka mete IP sa yo nan yon set nftables (`nftset=`), epi firewall la ka kite trafik sa a pase.
+- **Kach DNS apre login**: anvan login, tout non bay `10.10.0.1` ak yon TTL 1 s. Yon aparèy ki pa respekte TTL la ka toujou tonbe sou portal la pandan kèk segonn apre login.
+- **Menm koneksyon UDP**: nftables kenbe chwa rezolvè a pou chak koneksyon (conntrack, ~30 s). Si yon kliyan reitilize menm pò sous la jis apre login, li ka rete sou rezolvè captive la pou kèk segonn. Pifò sistèm chanje pò sous pou chak demann.
 - **MAC kopye**: yon aparèy ki kopye ni IP ni MAC yon kliyan ki konekte ka pase. Pa gen solisyon konplè sou rezo L2.
 - **TTL**: yon telefòn ki rooted ka chanje TTL li pou kache pataj koneksyon an.
 - **IPv6** bloke sou LAN an (dnsmasq bay IPv4 sèlman).

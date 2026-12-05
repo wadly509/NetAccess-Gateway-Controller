@@ -67,25 +67,41 @@ table inet netaccess {
 	map client_class {
 		type ipv4_addr : classid
 	}
+	# Per-client rate of queries to the captive resolver.
+	set dns_limit {
+		type ipv4_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 1m
+	}
 
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
-		# All DNS goes to our dnsmasq, even when the client set its own server.
-		iifname "{{.LAN}}" meta l4proto { tcp, udp } th dport 53 redirect to :53
+		# DNS goes to our resolvers even when the client set its own server:
+		# the normal one for logged-in clients, the captive one for the others.
+		iifname "{{.LAN}}" ip saddr . ether saddr @authorized meta l4proto { tcp, udp } th dport 53 redirect to :53
 		iifname "{{.LAN}}" ip saddr . ether saddr @authorized return
-		# Web traffic from clients not logged in goes to the portal. This also
-		# answers the OS connectivity checks, which makes phones open the portal.
+		iifname "{{.LAN}}" meta l4proto { tcp, udp } th dport 53 redirect to :{{.CaptiveDNS}}
+		# The captive resolver already points every name at the portal; this
+		# catches clients that connect to an IP directly. The portal answers
+		# the OS connectivity checks with a redirect, which makes phones open it.
 		iifname "{{.LAN}}" tcp dport 80 redirect to :80
 	}
 
 	chain input {
 		type filter hook input priority filter; policy accept;
 		iifname != "{{.LAN}}" accept
+		# Before the conntrack rule, so a flood on one flow is limited too.
+		meta l4proto { tcp, udp } th dport {{.CaptiveDNS}} update @dns_limit { ip saddr limit rate over 10/second burst 50 packets } drop
 		ct state established,related accept
-		udp dport { 53, 67 } accept
-		tcp dport { 53, 80 } accept
+		meta l4proto { tcp, udp } th dport { 53, {{.CaptiveDNS}} } accept
+		udp dport 67 accept
+		tcp dport 80 accept
 		icmp type echo-request accept
-		drop
+		# Refuse instead of dropping: before login every name resolves to the
+		# gateway, and HTTPS checks must fail at once for phones to show the portal.
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
 	}
 
 	chain forward {
@@ -125,8 +141,9 @@ func (f *Firewall) renderRuleset() string {
 	var b strings.Builder
 	ruleset.Execute(&b, struct {
 		LAN, WAN       string
+		CaptiveDNS     int
 		BlockTethering bool
-	}{f.lan, f.wan, f.blockTethering})
+	}{f.lan, f.wan, config.CaptiveDNSPort, f.blockTethering})
 	return b.String()
 }
 

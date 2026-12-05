@@ -83,6 +83,10 @@ func runGateway(args []string) error {
 	if err := os.WriteFile(dnsmasqConf, []byte(dnsmasq.Config(cfg)), 0o644); err != nil {
 		return err
 	}
+	captiveConf := filepath.Join(cfg.DataDir, "dnsmasq-captive.conf")
+	if err := os.WriteFile(captiveConf, []byte(dnsmasq.CaptiveConfig(cfg)), 0o644); err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -91,8 +95,9 @@ func runGateway(args []string) error {
 		Handler:           portal.New(cfg.LANIP(), sessions, netfw.LookupMAC),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	go func() { errc <- dnsmasq.Run(ctx, dnsmasqConf) }()
+	go func() { errc <- dnsmasq.Run(ctx, captiveConf) }()
 	go func() { errc <- srv.ListenAndServe() }()
 	go sessions.Run(ctx, 10*time.Second)
 	log.Printf("gateway running: LAN %s on %s, WAN on %s", cfg.LANAddress, cfg.LANInterface, cfg.WANInterface)
