@@ -38,6 +38,8 @@ Li pran apeprè 2 minit e mezi.
 
 ## Enstalasyon sou VM Debian 13 (UTM)
 
+Pou konekte VM Gateway la ak VM Kliyan an sou yon rezo LAN prive, gade [docs/utm-lan.md](../docs/utm-lan.md).
+
 1. Pake yo (`dnsmasq-base` sèlman, pa `dnsmasq`, paske pake sa a lanse pwòp sèvis li ki pran pò 53):
    ```sh
    sudo apt install nftables iproute2 dnsmasq-base
