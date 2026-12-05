@@ -37,3 +37,6 @@ coverage.html
 
 # macOS
 .DS_Store
+
+# Claude Code plugin state (oh-my-claudecode)
+.omc/
