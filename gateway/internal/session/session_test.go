@@ -84,6 +84,32 @@ func TestLoginInvalidCode(t *testing.T) {
 	}
 }
 
+func TestLoginRevokedGateway(t *testing.T) {
+	m, st, fw, now := setup(t)
+	active, unused := newTicket(t, st, 60, 0), newTicket(t, st, 60, 0)
+	if err := m.Login(active, ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveIdentity(store.Identity{GatewayID: "g1", ControllerURL: "wss://ctrl/v1/gateway/ws", Token: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Revoke(*now); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{unused, active} {
+		if err := m.Login(code, ip2, macB); !errors.Is(err, ErrGatewayRevoked) {
+			t.Fatalf("Login(%s) on a revoked gateway = %v, want ErrGatewayRevoked", code, err)
+		}
+	}
+	// The session that was active keeps running.
+	if err := m.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.allowed) != 1 || fw.allowed[ip1] != macA.String() {
+		t.Fatalf("allowed = %v, want only %s", fw.allowed, ip1)
+	}
+}
+
 func TestLoginMovesTicketToNewDevice(t *testing.T) {
 	m, st, fw, _ := setup(t)
 	code := newTicket(t, st, 60, 0)

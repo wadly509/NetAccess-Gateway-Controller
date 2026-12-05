@@ -2,15 +2,13 @@ package tlsself
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/base32"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strings"
 	"testing"
 	"time"
+
+	"netaccess/protocol"
 )
 
 func TestLoadCreatesKeyOnce(t *testing.T) {
@@ -48,22 +46,7 @@ func TestLoadNewHostsKeepsPin(t *testing.T) {
 	if got := certHosts(second.Leaf); !slices.Equal(got, []string{"10.0.0.5", "192.168.1.10"}) {
 		t.Fatalf("new certificate is for %v", got)
 	}
-	if Pin(second.Leaf) != Pin(first.Leaf) {
+	if protocol.Pin(second.Leaf) != protocol.Pin(first.Leaf) {
 		t.Fatal("pin changed with the hosts")
-	}
-}
-
-func TestPin(t *testing.T) {
-	cert, err := Load(t.TempDir(), []string{"localhost"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin := Pin(cert.Leaf)
-	if !regexp.MustCompile(`^([A-Z2-7]{4}-){12}[A-Z2-7]{4}$`).MatchString(pin) {
-		t.Fatalf("pin %q is not 13 groups of 4 base32 characters", pin)
-	}
-	sum := sha256.Sum256(cert.Leaf.RawSubjectPublicKeyInfo)
-	if want := strings.TrimRight(base32.StdEncoding.EncodeToString(sum[:]), "="); strings.ReplaceAll(pin, "-", "") != want {
-		t.Fatalf("pin %s is not the SHA-256 of the public key %s", pin, want)
 	}
 }

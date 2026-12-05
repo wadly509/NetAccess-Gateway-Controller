@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,6 +20,14 @@ type fakeStore struct {
 	users    map[string]store.User // by email
 	sessions map[string]string     // token hash -> email
 	logins   int
+	gateways map[string]*fakeGateway // by ID
+	audit    []string                // actions
+}
+
+type fakeGateway struct {
+	store.Gateway
+	codeHash, tokenHash string
+	expires             time.Time
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
@@ -50,15 +59,90 @@ func (f *fakeStore) SessionUser(_ context.Context, tokenHash []byte, _ time.Time
 	return f.users[email], nil
 }
 
-func newServer() (*Server, *fakeStore) {
-	st := &fakeStore{
-		users: map[string]store.User{"admin@example.com": {
-			ID: "u1", OrganizationID: "o1", Email: "admin@example.com", Role: "owner",
-			PasswordHash: auth.HashPassword("correct horse battery"),
-		}},
-		sessions: map[string]string{},
+func (f *fakeStore) CreateSite(_ context.Context, user store.User, name string) (store.Site, error) {
+	f.audit = append(f.audit, "site.create")
+	return store.Site{ID: siteID, Name: name}, nil
+}
+
+func (f *fakeStore) AddGateway(_ context.Context, user store.User, site, name string, codeHash []byte, expires time.Time) (store.Gateway, error) {
+	if site != siteID {
+		return store.Gateway{}, store.ErrNotFound
 	}
-	return New(st), st
+	id := fmt.Sprintf("00000000-0000-7000-8000-%012d", len(f.gateways)+1)
+	g := &fakeGateway{Gateway: store.Gateway{ID: id, SiteID: site, Name: name, Status: "pending", AdoptionExpiresAt: &expires},
+		codeHash: string(codeHash), expires: expires}
+	f.gateways[id] = g
+	f.audit = append(f.audit, "gateway.add")
+	return g.Gateway, nil
+}
+
+func (f *fakeStore) Gateway(_ context.Context, _, id string) (store.Gateway, error) {
+	g, ok := f.gateways[id]
+	if !ok {
+		return store.Gateway{}, store.ErrNotFound
+	}
+	return g.Gateway, nil
+}
+
+func (f *fakeStore) RevokeGateway(_ context.Context, _ store.User, id string, now time.Time) (store.Gateway, error) {
+	g, ok := f.gateways[id]
+	if !ok {
+		return store.Gateway{}, store.ErrNotFound
+	}
+	if g.Status == "revoked" {
+		return store.Gateway{}, store.ErrRevoked
+	}
+	g.Status, g.RevokedAt, g.tokenHash, g.codeHash = "revoked", &now, "", ""
+	f.audit = append(f.audit, "gateway.revoke")
+	return g.Gateway, nil
+}
+
+func (f *fakeStore) Adopt(_ context.Context, codeHash, tokenHash []byte, version, hostname, wanMAC string, now time.Time) (store.Adoption, error) {
+	for _, g := range f.gateways {
+		if g.Status == "pending" && g.codeHash == string(codeHash) && now.Before(g.expires) {
+			g.Status, g.tokenHash, g.codeHash, g.Version, g.Hostname, g.WANMAC = "active", string(tokenHash), "", version, hostname, wanMAC
+			return store.Adoption{GatewayID: g.ID, SiteName: "WiFi Delmas 33"}, nil
+		}
+	}
+	return store.Adoption{}, store.ErrNotFound
+}
+
+type fakeHub struct {
+	http.Handler
+	online  map[string]bool
+	revoked []string
+}
+
+func (h *fakeHub) Online(id string) bool { return h.online[id] }
+func (h *fakeHub) Revoke(id string)      { h.revoked = append(h.revoked, id) }
+
+const (
+	siteID = "0193a5c2-0000-7000-8000-00000000000a"
+	pin    = "M3QX-7KA2-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ-KKKK-LLLL"
+)
+
+func newServer() (*Server, *fakeStore) {
+	s, st, _ := newServerHub()
+	return s, st
+}
+
+func newServerHub() (*Server, *fakeStore, *fakeHub) {
+	st := &fakeStore{
+		users: map[string]store.User{
+			"admin@example.com": {
+				ID: "u1", OrganizationID: "o1", Email: "admin@example.com", Role: "owner",
+				PasswordHash: auth.HashPassword("correct horse battery"),
+			},
+			"seller@example.com": {
+				ID: "u2", OrganizationID: "o1", Email: "seller@example.com", Role: "seller",
+				PasswordHash: auth.HashPassword("seller password"),
+			},
+		},
+		sessions: map[string]string{},
+		gateways: map[string]*fakeGateway{},
+	}
+	h := &fakeHub{Handler: http.NotFoundHandler(), online: map[string]bool{}}
+	return New(st, h, Controller{URL: "https://192.168.1.10", Pin: pin}), st, h
 }
 
 func login(s *Server, email, password string) *httptest.ResponseRecorder {
@@ -158,7 +242,7 @@ func TestLoginRateLimit(t *testing.T) {
 	if w := login(s, "admin@example.com", "correct horse battery"); w.Code != http.StatusOK {
 		t.Fatalf("right password a minute later: %d, want 200", w.Code)
 	}
-	if n := len(s.failures); n != 0 {
+	if n := len(s.logins.failures); n != 0 {
 		t.Fatalf("%d IPs with failures after a successful login, want 0", n)
 	}
 }

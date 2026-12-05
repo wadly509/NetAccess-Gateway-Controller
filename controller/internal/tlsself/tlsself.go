@@ -7,11 +7,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base32"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -21,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -54,19 +51,6 @@ func Load(dir string, hosts []string) (tls.Certificate, error) {
 		}
 	}
 	return tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}, nil
-}
-
-// Pin returns the SHA-256 of the certificate's public key (its
-// SubjectPublicKeyInfo) in base32, in 13 groups of 4 characters. Gateways
-// check it instead of a certificate authority.
-func Pin(cert *x509.Certificate) string {
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	s := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
-	var groups []string
-	for i := 0; i < len(s); i += 4 {
-		groups = append(groups, s[i:i+4])
-	}
-	return strings.Join(groups, "-")
 }
 
 // loadKey reads the private key at path, or creates it, readable by its

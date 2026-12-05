@@ -4,7 +4,11 @@ go 1.27.4
 
 replace netaccess/protocol => ../protocol
 
-require modernc.org/sqlite v1.64.0
+require (
+	github.com/coder/websocket v1.8.15
+	modernc.org/sqlite v1.64.0
+	netaccess/protocol v0.0.0-00010101000000-000000000000
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

@@ -25,10 +25,21 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadACME(t *testing.T) {
+	cfg, err := load(t, `{"tls": "acme", "hosts": ["ctrl.example.com"], "acme_email": "ops@example.com", "database_url": "postgres:///netaccess"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS != "acme" || cfg.ACMEEmail != "ops@example.com" {
+		t.Fatalf("acme config not read: %+v", cfg)
+	}
+}
+
 func TestLoadInvalid(t *testing.T) {
 	for _, c := range []struct{ config, want string }{
-		{`{"hosts": ["a"], "database_url": "x"}`, `tls must be "self"`},
-		{`{"tls": "acme", "hosts": ["a"], "database_url": "x"}`, `tls must be "self"`},
+		{`{"hosts": ["a"], "database_url": "x"}`, `tls must be "self" or "acme"`},
+		{`{"tls": "letsencrypt", "hosts": ["a"], "database_url": "x"}`, `tls must be "self" or "acme"`},
+		{`{"tls": "acme", "hosts": ["ctrl.example.com", "203.0.113.7"], "database_url": "x"}`, "203.0.113.7 is an IP address"},
 		{`{"tls": "self", "database_url": "x"}`, "hosts is required"},
 		{`{"tls": "self", "hosts": [""], "database_url": "x"}`, "empty entry"},
 		{`{"tls": "self", "hosts": ["a"]}`, "database_url is required"},

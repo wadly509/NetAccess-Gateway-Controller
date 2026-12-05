@@ -1,5 +1,5 @@
 // Command netaccess-controller runs the NetAccess controller: the API of the
-// dashboard and, later, the hub the gateways connect to.
+// dashboard and the hub the gateways connect to.
 package main
 
 import (
@@ -11,20 +11,25 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/acme/autocert"
 	"golang.org/x/term"
 
 	"netaccess/controller/internal/api"
 	"netaccess/controller/internal/auth"
 	"netaccess/controller/internal/config"
+	"netaccess/controller/internal/hub"
 	"netaccess/controller/internal/store"
 	"netaccess/controller/internal/tlsself"
+	"netaccess/protocol"
 )
 
 const usage = `usage:
@@ -73,17 +78,26 @@ func runController(args []string) error {
 		return err
 	}
 	defer st.Close()
-	cert, err := loadCert(cfg)
+	tlsConfig, pin, err := serverTLS(cfg)
 	if err != nil {
 		return err
 	}
-	log.Printf("tls: own certificate for %s, pin %s", strings.Join(cfg.Hosts, ", "), tlsself.Pin(cert.Leaf))
-
+	if pin != "" {
+		log.Printf("tls: own certificate for %s, pin %s", strings.Join(cfg.Hosts, ", "), pin)
+	} else {
+		log.Printf("tls: Let's Encrypt certificates for %s", strings.Join(cfg.Hosts, ", "))
+	}
+	h := hub.New(st)
 	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           api.New(st),
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Addr:      cfg.Listen,
+		Handler:   api.New(st, h, api.Controller{URL: controllerURL(cfg), Pin: pin}),
+		TLSConfig: tlsConfig,
+		// The read timeouts bound API requests. The gateways' WebSockets stay
+		// open: net/http clears the deadlines of a connection the hub takes
+		// over. There is no WriteTimeout, which is meant for whole responses.
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
@@ -98,7 +112,44 @@ func runController(args []string) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
+	h.Shutdown()
 	return err
+}
+
+// serverTLS returns the TLS config of the server, and the pin gateways check
+// when the controller has its own certificate.
+func serverTLS(cfg *config.Config) (*tls.Config, string, error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, "", err
+	}
+	if cfg.TLS == "acme" {
+		m := &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			Cache:      autocert.DirCache(filepath.Join(cfg.DataDir, "acme")),
+			HostPolicy: autocert.HostWhitelist(cfg.Hosts...),
+			Email:      cfg.ACMEEmail,
+		}
+		// TLSConfig answers the tls-alpn-01 challenge on this port, which
+		// Let's Encrypt reaches on 443.
+		c := m.TLSConfig()
+		c.MinVersion = tls.VersionTLS12
+		return c, "", nil
+	}
+	cert, err := tlsself.Load(cfg.DataDir, cfg.Hosts)
+	if err != nil {
+		return nil, "", err
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, protocol.Pin(cert.Leaf), nil
+}
+
+// controllerURL is the address gateways adopt the controller at: the first
+// host, on the listen port.
+func controllerURL(cfg *config.Config) string {
+	host := cfg.Hosts[0]
+	if _, port, err := net.SplitHostPort(cfg.Listen); err == nil && port != "443" {
+		host = net.JoinHostPort(host, port)
+	}
+	return "https://" + host
 }
 
 // openStore connects to the database and brings its schema up to date.
@@ -114,13 +165,6 @@ func openStore(ctx context.Context, cfg *config.Config) (*store.Store, error) {
 	}
 	log.Printf("store: %d migrations applied", n)
 	return st, nil
-}
-
-func loadCert(cfg *config.Config) (tls.Certificate, error) {
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return tls.Certificate{}, err
-	}
-	return tlsself.Load(cfg.DataDir, cfg.Hosts)
 }
 
 // admin creates the organization and its first owner. The password is read
@@ -198,10 +242,13 @@ func pin(args []string) error {
 	if err != nil {
 		return err
 	}
-	cert, err := loadCert(cfg)
+	if cfg.TLS != "self" {
+		return errors.New(`pin: only with "tls": "self"; gateways check a Let's Encrypt certificate with the system's authorities`)
+	}
+	_, pin, err := serverTLS(cfg)
 	if err != nil {
 		return err
 	}
-	fmt.Println(tlsself.Pin(cert.Leaf))
+	fmt.Println(pin)
 	return nil
 }

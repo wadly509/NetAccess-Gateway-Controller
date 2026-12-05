@@ -1,8 +1,10 @@
-// Package auth hashes and checks dashboard passwords with argon2id.
+// Package auth hashes and checks dashboard passwords with argon2id, and the
+// random tokens of dashboard sessions and gateways.
 package auth
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
@@ -24,12 +26,27 @@ const (
 
 var b64 = base64.RawStdEncoding
 
+// At most maxParallel keys are derived at once. Each takes argonMemory, so a
+// burst of logins cannot exhaust the memory of a Raspberry Pi; the others wait.
+const maxParallel = 4
+
+var (
+	slots = make(chan struct{}, maxParallel)
+	idKey = argon2.IDKey // replaced by tests
+)
+
+func deriveKey(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
+	slots <- struct{}{}
+	defer func() { <-slots }()
+	return idKey(password, salt, time, memory, threads, keyLen)
+}
+
 // HashPassword returns the argon2id hash of password, in the PHC string format
 // ($argon2id$v=19$m=...,t=...,p=...$salt$key).
 func HashPassword(password string) string {
 	salt := make([]byte, saltLen)
 	rand.Read(salt)
-	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, keyLen)
+	key := deriveKey([]byte(password), salt, argonTime, argonMemory, argonThreads, keyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version, argonMemory, argonTime, argonThreads, b64.EncodeToString(salt), b64.EncodeToString(key))
 }
@@ -57,6 +74,21 @@ func CheckPassword(hash, password string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	got := argon2.IDKey([]byte(password), salt, time, memory, threads, uint32(len(want)))
+	got := deriveKey([]byte(password), salt, time, memory, threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
+}
+
+// NewToken returns a random token of 256 bits, for a session cookie or a
+// gateway.
+func NewToken() string {
+	b := make([]byte, 32)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// HashToken returns what the database keeps of a token: its SHA-256. A
+// random token of 256 bits needs no slow hash.
+func HashToken(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
 }

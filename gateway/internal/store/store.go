@@ -3,12 +3,13 @@
 package store
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"netaccess/protocol"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -34,6 +35,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 	end_reason  TEXT,
 	bytes_up    INTEGER NOT NULL DEFAULT 0,
 	bytes_down  INTEGER NOT NULL DEFAULT 0
+);
+-- The gateway's identity with the controller it adopted. It lives in this
+-- database, so a gateway whose database is erased must adopt again.
+CREATE TABLE IF NOT EXISTS controller (
+	id             INTEGER PRIMARY KEY CHECK (id = 1),
+	gateway_id     TEXT NOT NULL,
+	controller_url TEXT NOT NULL, -- WebSocket URL given at adoption
+	token          TEXT,          -- NULL once revoked
+	pin            TEXT NOT NULL, -- pin of the controller's own certificate; empty for a public one
+	config_rev     INTEGER NOT NULL DEFAULT 0,
+	tickets_rev    INTEGER NOT NULL DEFAULT 0,
+	revoked_at     INTEGER
 );
 `
 
@@ -107,7 +120,7 @@ func (s *Store) CreateTickets(n, minutes, dataMB, downKbps, upKbps int) ([]Ticke
 	now := time.Now()
 	var tickets []Ticket
 	for range n {
-		t := Ticket{Code: newCode(), Minutes: minutes, DataMB: dataMB, DownKbps: downKbps, UpKbps: upKbps, CreatedAt: now}
+		t := Ticket{Code: protocol.NewCode(8), Minutes: minutes, DataMB: dataMB, DownKbps: downKbps, UpKbps: upKbps, CreatedAt: now}
 		_, err := tx.Exec(`INSERT INTO tickets (code, minutes, data_mb, down_kbps, up_kbps, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 			t.Code, t.Minutes, t.DataMB, t.DownKbps, t.UpKbps, now.Unix())
 		if err != nil {
@@ -116,19 +129,6 @@ func (s *Store) CreateTickets(n, minutes, dataMB, downKbps, upKbps int) ([]Ticke
 		tickets = append(tickets, t)
 	}
 	return tickets, tx.Commit()
-}
-
-// codeAlphabet has 32 characters, so each random byte maps to one without
-// bias. It leaves out 0, 1, I and O, which are easy to confuse.
-const codeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-
-func newCode() string {
-	b := make([]byte, 8)
-	rand.Read(b)
-	for i := range b {
-		b[i] = codeAlphabet[int(b[i])%len(codeAlphabet)]
-	}
-	return string(b)
 }
 
 const ticketColumns = `code, minutes, data_mb, down_kbps, up_kbps, created_at, activated_at, bytes_used`
@@ -235,4 +235,56 @@ func (s *Store) AddUsage(sess Session, up, down int64) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Identity is what the gateway keeps of its adoption.
+type Identity struct {
+	GatewayID     string
+	ControllerURL string
+	Token         string // empty once revoked
+	Pin           string // empty when the controller has a public certificate
+	ConfigRev     int64
+	TicketsRev    int64
+	RevokedAt     time.Time // zero unless revoked
+}
+
+// Identity returns the gateway's identity, or ErrNotFound if it never
+// adopted a controller.
+func (s *Store) Identity() (Identity, error) {
+	var id Identity
+	var token sql.NullString
+	var revoked sql.NullInt64
+	err := s.db.QueryRow(`SELECT gateway_id, controller_url, token, pin, config_rev, tickets_rev, revoked_at FROM controller`).
+		Scan(&id.GatewayID, &id.ControllerURL, &token, &id.Pin, &id.ConfigRev, &id.TicketsRev, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Identity{}, ErrNotFound
+	}
+	id.Token = token.String
+	if revoked.Valid {
+		id.RevokedAt = time.Unix(revoked.Int64, 0)
+	}
+	return id, err
+}
+
+// SaveIdentity replaces the gateway's identity with a new adoption.
+func (s *Store) SaveIdentity(id Identity) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO controller (id, gateway_id, controller_url, token, pin) VALUES (1, ?, ?, ?, ?)`,
+		id.GatewayID, id.ControllerURL, id.Token, id.Pin)
+	return err
+}
+
+// Revoke forgets the gateway's token: the controller revoked it.
+func (s *Store) Revoke(at time.Time) error {
+	_, err := s.db.Exec(`UPDATE controller SET token = NULL, revoked_at = ?`, at.Unix())
+	return err
+}
+
+// Revoked reports whether the controller revoked the gateway.
+func (s *Store) Revoked() (bool, error) {
+	var revoked bool
+	err := s.db.QueryRow(`SELECT revoked_at IS NOT NULL FROM controller`).Scan(&revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return revoked, err
 }

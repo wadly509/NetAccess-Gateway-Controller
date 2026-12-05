@@ -284,3 +284,15 @@ func Decode(b []byte) (Message, error) {
 	}
 	return msg, nil
 }
+
+// ErrorReply returns the error message that answers a received message
+// Decode refused with err.
+func ErrorReply(b []byte, err error) Error {
+	var env envelope
+	json.Unmarshal(b, &env)
+	code := ErrorBadMessage
+	if errors.Is(err, ErrUnknownType) {
+		code = ErrorUnknownType
+	}
+	return Error{Code: code, Message: err.Error(), About: env.Type}
+}

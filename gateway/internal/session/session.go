@@ -17,9 +17,10 @@ import (
 )
 
 var (
-	ErrInvalidTicket = errors.New("invalid ticket")
-	ErrTicketExpired = errors.New("ticket expired")
-	ErrQuotaExceeded = errors.New("ticket data used up")
+	ErrInvalidTicket  = errors.New("invalid ticket")
+	ErrTicketExpired  = errors.New("ticket expired")
+	ErrQuotaExceeded  = errors.New("ticket data used up")
+	ErrGatewayRevoked = errors.New("gateway revoked by its controller")
 )
 
 // Firewall grants and removes client access. *netfw.Firewall implements it.
@@ -84,11 +85,19 @@ func (m *Manager) Restore() error {
 
 // Login gives the device at ip and mac access with a ticket code. A ticket
 // works on one device at a time: logging in again, for example after a phone
-// changed its random MAC, moves the ticket to the new device.
+// changed its random MAC, moves the ticket to the new device. A gateway its
+// controller revoked refuses every login; active sessions run to their end.
 func (m *Manager) Login(code string, ip netip.Addr, mac net.HardwareAddr) error {
 	code = strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(code))
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	revoked, err := m.store.Revoked()
+	if err != nil {
+		return err
+	}
+	if revoked {
+		return ErrGatewayRevoked
+	}
 	t, err := m.store.Ticket(code)
 	if errors.Is(err, store.ErrNotFound) {
 		return ErrInvalidTicket

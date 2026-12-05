@@ -144,9 +144,13 @@ func TestUnknownFieldsIgnored(t *testing.T) {
 }
 
 func TestUnknownType(t *testing.T) {
-	_, err := Decode([]byte(`{"type": "gateway.reboot", "data": {}}`))
+	b := []byte(`{"type": "gateway.reboot", "data": {}}`)
+	_, err := Decode(b)
 	if !errors.Is(err, ErrUnknownType) || !strings.Contains(err.Error(), `"gateway.reboot"`) {
 		t.Fatalf("Decode = %v, want ErrUnknownType naming the type", err)
+	}
+	if reply := ErrorReply(b, err); reply.Code != ErrorUnknownType || reply.About != "gateway.reboot" {
+		t.Fatalf("ErrorReply = %+v, want code unknown_type about gateway.reboot", reply)
 	}
 }
 
@@ -156,8 +160,13 @@ func TestBadMessage(t *testing.T) {
 		`{"type": "events.ack", "data": {"upto": "seven"}}`,
 		`{"type": "events.ack"}`,
 	} {
-		if _, err := Decode([]byte(b)); err == nil || errors.Is(err, ErrUnknownType) {
+		_, err := Decode([]byte(b))
+		if err == nil || errors.Is(err, ErrUnknownType) {
 			t.Errorf("Decode(%s) = %v, want a bad message error", b, err)
+			continue
+		}
+		if reply := ErrorReply([]byte(b), err); reply.Code != ErrorBadMessage {
+			t.Errorf("ErrorReply for %s = %+v, want code bad_message", b, reply)
 		}
 	}
 }

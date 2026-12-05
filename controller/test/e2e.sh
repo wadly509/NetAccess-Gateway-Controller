@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end test of stage 0: Postgres and the controller, each in a Docker
-# container on their own network. It runs on the host and drives the
-# containers with docker exec, so it sticks to bash 3.2 (macOS).
+# End-to-end test of the controller (docs/controller-konsepsyon.md, section
+# 7): Postgres, the controller and a gateway, each in a Docker container on
+# their own network. The gateway's container runs the network of
+# gateway/test/netns.sh, so it reaches the controller through the NAT of its
+# upstream router, and the controller has no route to it. The script runs on
+# the host and drives the containers with docker exec, so it sticks to bash
+# 3.2 (macOS); it reads JSON with jq.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -9,16 +13,24 @@ run=netaccess-e2e-$$
 net=$run
 pg=$run-postgres
 ctrl=$run-controller
+gw=$run-gateway
+# Fixed addresses: test/controller.json names the controller's.
+subnet=10.231.77
+ctrl_ip=$subnet.10
 
 pass() { echo "PASS: $*"; }
 fail() {
   echo "FAIL: $*" >&2
   echo "--- controller log" >&2
   docker logs "$ctrl" 2>&1 | tail -20 >&2 || true
+  if docker exec "$gw" true 2>/dev/null; then
+    echo "--- gateway log" >&2
+    docker exec "$gw" tail -20 /tmp/gateway.log >&2 || true
+  fi
   exit 1
 }
 cleanup() {
-  docker rm -f "$ctrl" "$pg" >/dev/null 2>&1 || true
+  docker rm -f "$gw" "$ctrl" "$pg" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -54,8 +66,9 @@ served_pin() {
     openssl dgst -sha256 -binary | base32 -w0' | tr -d '=' | sed -E 's/(....)/\1-/g; s/-$//'
 }
 
-docker network create "$net" >/dev/null
-docker run -d --name "$pg" --network "$net" --network-alias postgres \
+docker network create --subnet "$subnet.0/24" "$net" >/dev/null ||
+  fail "could not create the Docker network $subnet.0/24; is another network using it?"
+docker run -d --name "$pg" --network "$net" --ip "$subnet.5" --network-alias postgres \
   -e POSTGRES_PASSWORD=test -e POSTGRES_DB=netaccess postgres:17-alpine >/dev/null
 # During its first setup Postgres listens on a socket only, so wait for TCP.
 for _ in $(seq 60); do
@@ -64,7 +77,7 @@ for _ in $(seq 60); do
 done
 docker exec "$pg" pg_isready -q -h 127.0.0.1 -U postgres || fail "Postgres did not start"
 
-docker run -d --name "$ctrl" --network "$net" netaccess-controller-e2e >/dev/null
+docker run -d --name "$ctrl" --network "$net" --ip "$ctrl_ip" netaccess-controller-e2e >/dev/null
 wait_healthy
 
 want_tables="audit_log gateways organizations plans sessions sites ticket_batches tickets usage user_sessions users"
@@ -132,5 +145,255 @@ served=$(served_pin)
 request GET /v1/me -H "Cookie: $cookie"
 [[ $status == 200 ]] || fail "the session stopped working after the restart: $status $body"
 pass "after a restart the pin is the same ($pin), and the session still works"
+
+# ---- Stage 1: adoption, TLS, connection, heartbeat, revocation
+
+gw() { docker exec "$gw" "$@"; }
+client() { docker exec "$gw" ip netns exec client "$@"; }
+upstream() { docker exec "$gw" ip netns exec upstream "$@"; }
+gwdb() { docker exec "$gw" sqlite3 /var/lib/netaccess/gateway.db "$1"; }
+
+# api METHOD PATH [JSON] calls the API as the admin logged in above.
+api() {
+  if [[ $# -gt 2 ]]; then
+    request "$1" "$2" -H "Cookie: $cookie" -H 'Content-Type: application/json' -d "$3"
+  else
+    request "$1" "$2" -H "Cookie: $cookie"
+  fi
+}
+field() { printf '%s' "$body" | jq -r "$1"; }
+
+# start_gateway [VAR=value...] starts the gateway with the given environment,
+# in its own process group, so that stop_gateway also stops its dnsmasq, like
+# systemd does.
+start_gateway() {
+  docker exec -d "$gw" env "$@" setsid sh -c 'echo $$ >/tmp/gateway.pid; exec netaccess-gateway run >>/tmp/gateway.log 2>&1'
+}
+stop_gateway() {
+  gw sh -c 'pid=$(cat /tmp/gateway.pid); kill $pid; while kill -0 $pid 2>/dev/null; do sleep 0.1; done
+    kill -- -$pid 2>/dev/null; sleep 0.5'
+}
+# mark_gateway_log remembers the end of the gateway's log; gateway_log_since
+# prints what came after.
+mark_gateway_log() { gw_mark=$(gw sh -c 'wc -l </tmp/gateway.log' | tr -d ' '); }
+gateway_log_since() { gw tail -n "+$((gw_mark + 1))" /tmp/gateway.log; }
+# wait_gateway_log TEXT waits up to 30 s for TEXT in the gateway's log since the mark.
+wait_gateway_log() {
+  for _ in $(seq 30); do
+    gateway_log_since | grep -qF "$1" && return 0
+    sleep 1
+  done
+  return 1
+}
+adoptions() { docker logs "$ctrl" 2>&1 | grep -c 'api: adopt from' || true; }
+
+# wait_gateway ID CONDITION SECONDS waits until the jq CONDITION holds for
+# the gateway in the API, and sets $waited to the seconds it took.
+wait_gateway() {
+  local start
+  start=$(date +%s)
+  while :; do
+    api GET "/v1/gateways/$1"
+    [[ $(field "$2") == true ]] && { waited=$(($(date +%s) - start)); return 0; }
+    (( $(date +%s) - start >= $3 )) && return 1
+    sleep 1
+  done
+}
+
+# add_gateway NAME adds a gateway to the site, and sets $gid, $code and $command.
+add_gateway() {
+  api POST "/v1/sites/$site/gateways" "{\"name\": \"$1\"}"
+  [[ $status == 201 ]] || fail "add gateway $1: $status $body"
+  gid=$(field .id)
+  code=$(field .adoption_code)
+  command=$(field .adopt_command)
+}
+
+# login_page IP CODE logs in from the client's address IP, and prints the page.
+login_page() { client curl -s -L --interface "$1" -d "code=$2" http://10.10.0.1/login; }
+login_status() { client curl -s -o /dev/null -w '%{http_code}' --interface "$1" -d "code=$2" http://10.10.0.1/login; }
+
+# --init reaps the processes start_gateway detaches, so stop_gateway sees them end.
+docker run -d --init --name "$gw" --privileged --network "$net" --ip "$subnet.20" netaccess-gateway-e2e sleep infinity >/dev/null
+gw bash /netns.sh || fail "network of the gateway's container"
+start_gateway
+client dhcpcd -4 -1 -t 20 eth0 >/dev/null 2>&1 || fail "the client got no DHCP lease"
+client_ip=$(client ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+# A second address on the client, never logged in, sees the error pages.
+client ip addr add 10.10.0.51/24 dev eth0
+gw curl -sk -m 5 -o /dev/null "https://$ctrl_ip/healthz" || fail "the gateway cannot reach the controller"
+pass "the gateway runs behind the NAT of its upstream router, reaches the controller and is not adopted; the client has $client_ip"
+
+api POST /v1/sites '{"name": "WiFi Test"}'
+[[ $status == 201 ]] || fail "create site: $status $body"
+site=$(field .id)
+add_gateway "Gateway 1"
+code1=$code
+[[ $code1 =~ ^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$ ]] || fail "adoption code '$code1'"
+[[ $(field .pin) == "$pin" && $(field .status) == pending ]] || fail "added gateway: $body"
+[[ $command == "sudo netaccess-gateway adopt -controller https://$ctrl_ip -code $code1 -pin $pin" ]] ||
+  fail "adopt command '$command'"
+audits=$(sql "SELECT string_agg(action, ' ' ORDER BY id) FROM audit_log WHERE action <> 'user.login'")
+[[ $audits == "site.create gateway.add" ]] || fail "audit_log has '$audits'"
+pass "the API made a site and a gateway, with code $code1, the pin and the adopt command; audit_log has $audits"
+
+wrong=AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA
+out=$(gw netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code1" -pin "$wrong" 2>&1) &&
+  fail "adopt with a wrong pin worked: $out"
+[[ $out == *"pin mismatch: the controller's key has pin $pin"* ]] || fail "adopt with a wrong pin: $out"
+[[ $(adoptions) == 0 ]] || fail "the controller received the code despite the wrong pin"
+pass "(2) with a wrong pin, adopt stops before sending the code"
+
+out=$(printf 'no\n' | docker exec -i "$gw" netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code1" 2>&1) &&
+  fail "adopt went on after 'no': $out"
+[[ $out == *"$pin"* && $out == *"adoption cancelled"* ]] || fail "adopt without a pin, answer no: $out"
+[[ $(adoptions) == 0 ]] || fail "the controller received the code after 'no'"
+out=$(printf 'yes\n' | docker exec -i "$gw" netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code1" 2>&1) ||
+  fail "adopt without a pin, answer yes: $out"
+[[ $out == *"$pin"* && $out == *Adopted* ]] || fail "adopt without a pin, answer yes: $out"
+stored=$(gwdb "SELECT gateway_id || ' ' || pin FROM controller")
+[[ $stored == "$gid $pin" ]] || fail "the gateway stored '$stored', want '$gid $pin'"
+pass "(3) TOFU: adopt without -pin shows the API's pin; after 'no' the controller received nothing, after 'yes' the gateway adopted and kept the pin; (2) so the code was still valid"
+
+out=$(gw netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code1" -pin "$pin" 2>&1) &&
+  fail "the same code adopted twice: $out"
+[[ $out == *"unknown, used or expired adoption code"* ]] || fail "code used twice: $out"
+add_gateway "Gateway 2"
+sql "UPDATE gateways SET adoption_expires_at = now() - interval '1 minute' WHERE id = '$gid'" >/dev/null
+out=$(gw netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code" -pin "$pin" 2>&1) &&
+  fail "an expired code adopted: $out"
+[[ $out == *"unknown, used or expired adoption code"* ]] || fail "expired code: $out"
+for i in 1 2 3 4 5; do
+  request POST /v1/adopt -H 'Content-Type: application/json' -d '{"code": "WRONG234"}'
+  [[ $status == 403 ]] || fail "unknown code $i: $status $body"
+done
+request POST /v1/adopt -H 'Content-Type: application/json' -d '{"code": "WRONG234"}'
+[[ $status == 429 ]] || fail "6th unknown code within a minute: $status $body"
+pass "(6) the controller refuses a code used twice, an expired code, and the 6th unknown code within a minute (429)"
+
+add_gateway "Gateway 3"
+g3=$gid
+out=$(gw sh -c "${command#sudo }" 2>&1) || fail "the adopt command from the API: $out"
+mark_gateway_log
+stop_gateway
+start_gateway
+wait_gateway "$g3" .online 5 || fail "(1) the gateway is not online 5 s after it restarted"
+online_after=$waited
+wait_gateway_log "connected to wss://$ctrl_ip/v1/gateway/ws as gateway $g3" || fail "(1) the gateway's log does not show the connection"
+wait_gateway "$g3" '.last_heartbeat != null' 5 || fail "(1) no heartbeat stored: $body"
+[[ $(field .status) == active && $(field .version) == 0.2.0 && $(field .hostname) == "$(gw hostname)" ]] ||
+  fail "(1) gateway after adoption: $body"
+[[ $(field .wan_mac) == "$(gw cat /sys/class/net/wan0/address)" ]] || fail "(1) wan_mac in $body"
+skew=$(field .clock_skew_ms)
+(( skew > -5000 && skew < 5000 )) || fail "(1) clock_skew_ms $skew"
+[[ $(field .last_heartbeat.active_sessions) == 0 && $(field .last_heartbeat.mem_free_mb) -gt 0 ]] ||
+  fail "(1) no heartbeat stored: $body"
+pass "(1) with the API's command (adopt -pin), the gateway is online ${online_after} s after its restart, without any test CA; the controller has its version, hostname, WAN MAC, clock skew (${skew} ms) and heartbeat"
+
+docker restart "$ctrl" >/dev/null
+restarted=$(date +%s)
+wait_healthy
+wait_gateway "$g3" .online 70 || fail "(7) the gateway is not online 70 s after the controller restarted"
+pass "(7) after the controller restarted, the gateway is online again within $(($(date +%s) - restarted)) s"
+
+# A fake controller at the same address: the same software with another key.
+key_dir=/var/lib/netaccess-controller
+docker exec "$ctrl" sh -c "cd $key_dir && mv tls.key tls.key.real && rm tls.crt"
+mark_gateway_log
+docker restart "$ctrl" >/dev/null
+wait_healthy
+fake=$(docker exec "$ctrl" netaccess-controller pin)
+[[ $fake != "$pin" ]] || fail "(4) the fake controller has the real pin"
+wait_gateway_log "pin mismatch: the controller's key has pin $fake, expected $pin" ||
+  fail "(4) the gateway's log does not show the pin mismatch"
+api GET "/v1/gateways/$g3"
+[[ $(field .online) == false ]] || fail "(4) the gateway is online with the fake controller"
+ticket=$(gw netaccess-gateway tickets create -minutes 30)
+[[ $(login_status "$client_ip" "$ticket") == 303 ]] || fail "(4) local login while the controller has another key"
+client curl -s http://10.10.0.1/ | grep -q "Ou konekte" || fail "(4) the portal does not show the session"
+docker exec "$ctrl" sh -c "cd $key_dir && mv tls.key.real tls.key && rm tls.crt"
+docker restart "$ctrl" >/dev/null
+restarted=$(date +%s)
+wait_healthy
+[[ $(docker exec "$ctrl" netaccess-controller pin) == "$pin" ]] || fail "(4) the real key did not come back"
+wait_gateway "$g3" .online 70 || fail "(4) the gateway is not online 70 s after the real key came back"
+pass "(4) with another key at the controller's address, the gateway refuses to connect, logs the pin mismatch and stays offline while local logins go on; with the real key it is online again within $(($(date +%s) - restarted)) s"
+
+upstream nft add table ip e2e_block
+upstream nft add chain ip e2e_block forward '{ type filter hook forward priority 0; }'
+upstream nft add rule ip e2e_block forward ip daddr "$ctrl_ip" drop
+upstream nft add rule ip e2e_block forward ip saddr "$ctrl_ip" drop
+wait_gateway "$g3" '.online | not' 100 || fail "(8) the gateway is still online 100 s after upstream blocked the controller"
+offline_after=$waited
+ticket=$(gw netaccess-gateway tickets create -minutes 30)
+[[ $(login_status "$client_ip" "$ticket") == 303 ]] || fail "(8) local login while the controller is blocked"
+upstream nft delete table ip e2e_block
+wait_gateway "$g3" .online 100 || fail "(8) the gateway is not online 100 s after upstream unblocked the controller"
+pass "(8) blocked by upstream, the gateway is offline after ${offline_after} s and local logins go on; unblocked, it is online again after ${waited} s"
+
+mark_gateway_log
+stop_gateway
+start_gateway NETACCESS_CLOCK_OFFSET=-8760h
+year_ms=$((365 * 24 * 3600 * 1000))
+wait_gateway "$g3" ".online and .clock_skew_ms > -$year_ms - 10000 and .clock_skew_ms < -$year_ms + 10000" 10 ||
+  fail "the gateway a year behind is not online with clock_skew_ms about -$year_ms 10 s after its restart: $body"
+skew=$(field .clock_skew_ms)
+wait_gateway "$g3" ".last_heartbeat.time < \"2026\"" 5 || fail "no heartbeat from the gateway a year behind: $body"
+first=$(field .last_heartbeat.time)
+# The server's ReadTimeout (30 s) must not end the WebSocket.
+sleep 35
+api GET "/v1/gateways/$g3"
+[[ $(field .online) == true && $(field .last_heartbeat.time) != "$first" ]] || fail "no second heartbeat 35 s later: $body"
+connections=$(gateway_log_since | grep -c "controller: connected to" || true)
+[[ $connections == 1 ]] || fail "the gateway connected $connections times in 35 s, want 1"
+pass "a gateway whose clock is a year behind (NETACCESS_CLOCK_OFFSET=-8760h) connects with its pin (clock_skew_ms $skew); its WebSocket outlives the server's 30 s ReadTimeout, with heartbeats every 30 s"
+
+token=$(gwdb "SELECT token FROM controller")
+mark_gateway_log
+api POST "/v1/gateways/$g3/revoke"
+[[ $status == 200 && $(field .status) == revoked ]] || fail "(9) revoke: $status $body"
+wait_gateway_log "the controller revoked this gateway (close code 4001)" || fail "(9) the gateway's log does not show close code 4001"
+[[ $(gwdb "SELECT token IS NULL AND revoked_at IS NOT NULL FROM controller") == 1 ]] || fail "(9) the gateway kept its token"
+got=$(gw curl -sk -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "https://$ctrl_ip/v1/gateway/ws")
+[[ $got == 401 ]] || fail "(9) connecting with the revoked token: $got, want 401"
+client curl -s http://10.10.0.1/ | grep -q "Ou konekte" || fail "(9) the active session ended"
+ticket=$(gw netaccess-gateway tickets create -minutes 30)
+login_page 10.10.0.51 "$ticket" | grep -q "Gateway sa a pa aktive." || fail "(9) a new login was not refused"
+[[ $(sql "SELECT count(*) FROM audit_log WHERE action = 'gateway.revoke' AND target = 'gateway:$g3'") == 1 ]] ||
+  fail "(9) no gateway.revoke in audit_log"
+mark_gateway_log
+stop_gateway
+start_gateway
+wait_gateway_log "this gateway was revoked" || fail "(9) after a restart the gateway forgot it was revoked"
+login_page 10.10.0.51 "$ticket" | grep -q "Gateway sa a pa aktive." || fail "(9) a new login was accepted after a restart"
+pass "(9) after Revoke the connection closes with 4001, the old token gets 401, the active session goes on, new logins get \"Gateway sa a pa aktive.\" (also after a restart), and audit_log has gateway.revoke"
+
+# Cloud mode: a certificate from a test CA, which the gateway trusts through
+# SSL_CERT_FILE. With "tls": "self", the controller serves the certificate it
+# finds next to its key when it is for its hosts; Let's Encrypt itself is
+# tested by hand.
+docker exec "$ctrl" sh -c "set -e; mkdir -p /tmp/ca; cd /tmp/ca
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -days 2 -subj '/CN=NetAccess Test CA' 2>/dev/null
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out tls.key
+  openssl req -new -key tls.key -subj '/CN=NetAccess Controller' -out tls.csr
+  printf 'subjectAltName=IP:$ctrl_ip,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' >ext
+  openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out tls.crt 2>/dev/null
+  cp tls.key tls.crt $key_dir/"
+docker restart "$ctrl" >/dev/null
+wait_healthy
+issuer=$(docker exec "$ctrl" sh -c 'openssl s_client -connect localhost:443 </dev/null 2>/dev/null | openssl x509 -noout -issuer')
+[[ $issuer == *"NetAccess Test CA"* ]] || fail "(5) the controller serves a certificate from '$issuer'"
+docker exec "$ctrl" cat /tmp/ca/ca.pem | docker exec -i "$gw" sh -c 'cat >/ca.pem'
+add_gateway "Gateway 4"
+out=$(docker exec "$gw" env SSL_CERT_FILE=/ca.pem netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code" </dev/null 2>&1) ||
+  fail "(5) adopt without a pin from a controller with a CA certificate: $out"
+[[ $out == *Adopted* && $out != *"pin is"* ]] || fail "(5) adopt asked about the pin: $out"
+[[ $(gwdb "SELECT gateway_id || ' [' || pin || ']' FROM controller") == "$gid []" ]] || fail "(5) the gateway stored a pin"
+mark_gateway_log
+stop_gateway
+start_gateway SSL_CERT_FILE=/ca.pem
+wait_gateway "$gid" .online 10 || fail "(5) the gateway is not online 10 s after its restart"
+[[ $(login_status 10.10.0.51 "$ticket") == 303 ]] || fail "(5) logins are still refused after a new adoption"
+pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online in ${waited} s, and logins work again"
 
 echo "ALL PASSED"

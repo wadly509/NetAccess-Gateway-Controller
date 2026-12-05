@@ -3,14 +3,12 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +22,18 @@ type Store interface {
 	UserByEmail(ctx context.Context, email string) (store.User, error)
 	StartUserSession(ctx context.Context, userID string, tokenHash []byte, expires time.Time, ip string) error
 	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (store.User, error)
+	CreateSite(ctx context.Context, user store.User, name string) (store.Site, error)
+	AddGateway(ctx context.Context, user store.User, siteID, name string, codeHash []byte, expires time.Time) (store.Gateway, error)
+	Gateway(ctx context.Context, organizationID, id string) (store.Gateway, error)
+	RevokeGateway(ctx context.Context, user store.User, id string, now time.Time) (store.Gateway, error)
+	Adopt(ctx context.Context, codeHash, tokenHash []byte, version, hostname, wanMAC string, now time.Time) (store.Adoption, error)
+}
+
+// Hub serves the gateways' WebSocket. *hub.Hub implements it.
+type Hub interface {
+	http.Handler
+	Online(id string) bool
+	Revoke(id string)
 }
 
 const (
@@ -31,8 +41,9 @@ const (
 	sessionTTL    = 7 * 24 * time.Hour
 )
 
-// Each IP may fail to log in maxFailures times per failureWindow, which makes
-// guessing passwords impractical.
+// Each IP may fail to log in, or to adopt the controller, maxFailures times
+// per failureWindow, which makes guessing passwords and adoption codes
+// impractical.
 const (
 	maxFailures   = 5
 	failureWindow = time.Minute
@@ -42,20 +53,36 @@ const (
 // long as for a wrong password and does not tell which emails exist.
 var dummyHash = auth.HashPassword("dummy password")
 
+// Controller tells gateways how to reach and check the controller.
+type Controller struct {
+	URL string // e.g. https://192.168.1.10
+	Pin string // pin of the controller's own certificate; empty with Let's Encrypt
+}
+
 type Server struct {
 	store Store
+	hub   Hub
+	ctrl  Controller
 	now   func() time.Time
 	mux   *http.ServeMux
 
-	mu       sync.Mutex
-	failures map[netip.Addr][]time.Time // recent failed logins per IP
+	logins    *limiter // failed logins
+	adoptions *limiter // unknown adoption codes
 }
 
-func New(st Store) *Server {
-	s := &Server{store: st, now: time.Now, mux: http.NewServeMux(), failures: map[netip.Addr][]time.Time{}}
+func New(st Store, h Hub, ctrl Controller) *Server {
+	s := &Server{store: st, hub: h, ctrl: ctrl, now: time.Now, mux: http.NewServeMux()}
+	s.logins = newLimiter(func() time.Time { return s.now() })
+	s.adoptions = newLimiter(func() time.Time { return s.now() })
 	s.mux.HandleFunc("GET /healthz", s.healthz)
 	s.mux.HandleFunc("POST /v1/login", s.login)
-	s.mux.HandleFunc("GET /v1/me", s.me)
+	s.mux.HandleFunc("GET /v1/me", s.withUser(s.me, "owner", "admin", "seller"))
+	s.mux.HandleFunc("POST /v1/sites", s.withUser(s.createSite, "owner", "admin"))
+	s.mux.HandleFunc("POST /v1/sites/{id}/gateways", s.withUser(s.addGateway, "owner", "admin"))
+	s.mux.HandleFunc("GET /v1/gateways/{id}", s.withUser(s.gateway, "owner", "admin", "seller"))
+	s.mux.HandleFunc("POST /v1/gateways/{id}/revoke", s.withUser(s.revokeGateway, "owner", "admin"))
+	s.mux.HandleFunc("POST /v1/adopt", s.adopt)
+	s.mux.Handle("GET /v1/gateway/ws", h)
 	return s
 }
 
@@ -86,7 +113,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "body must be JSON with email and password")
 		return
 	}
-	attempt, ok := s.countAttempt(ip)
+	attempt, ok := s.logins.countAttempt(ip)
 	if !ok {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "too many failed logins, wait a minute")
@@ -111,15 +138,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "wrong email or password")
 		return
 	}
-	token := make([]byte, 32)
-	rand.Read(token)
-	value := base64.RawURLEncoding.EncodeToString(token)
+	value := auth.NewToken()
 	expires := s.now().Add(sessionTTL)
-	if err := s.store.StartUserSession(r.Context(), user.ID, hashToken(value), expires, ip.String()); err != nil {
+	if err := s.store.StartUserSession(r.Context(), user.ID, auth.HashToken(value), expires, ip.String()); err != nil {
 		s.internalError(w, "login", err)
 		return
 	}
-	s.forgetAttempt(ip, attempt)
+	s.logins.forgetAttempt(ip, attempt)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    value,
@@ -133,51 +158,74 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userJSON(user))
 }
 
-func (s *Server) me(w http.ResponseWriter, r *http.Request) {
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "not logged in")
-		return
-	}
-	user, err := s.store.SessionUser(r.Context(), hashToken(c.Value), s.now())
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusUnauthorized, "not logged in")
-		return
-	}
-	if err != nil {
-		s.internalError(w, "me", err)
-		return
-	}
+func (s *Server) me(w http.ResponseWriter, r *http.Request, user store.User) {
 	writeJSON(w, http.StatusOK, userJSON(user))
 }
 
-// countAttempt counts a login attempt from ip as a failure until it succeeds,
-// and reports false, without counting it, if ip already has maxFailures within
+// withUser serves h to logged-in users with one of the given roles.
+func (s *Server) withUser(h func(http.ResponseWriter, *http.Request, store.User), roles ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "not logged in")
+			return
+		}
+		user, err := s.store.SessionUser(r.Context(), auth.HashToken(c.Value), s.now())
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "not logged in")
+			return
+		}
+		if err != nil {
+			s.internalError(w, r.URL.Path, err)
+			return
+		}
+		if !slices.Contains(roles, user.Role) {
+			writeError(w, http.StatusForbidden, "your role cannot do this")
+			return
+		}
+		h(w, r, user)
+	}
+}
+
+// limiter allows each IP maxFailures failed attempts per failureWindow.
+type limiter struct {
+	now func() time.Time
+
+	mu       sync.Mutex
+	failures map[netip.Addr][]time.Time // recent failures per IP
+}
+
+func newLimiter(now func() time.Time) *limiter {
+	return &limiter{now: now, failures: map[netip.Addr][]time.Time{}}
+}
+
+// countAttempt counts an attempt from ip as a failure until it succeeds, and
+// reports false, without counting it, if ip already has maxFailures within
 // failureWindow. Checking and counting under one lock keeps parallel requests
 // from getting past the limit.
-func (s *Server) countAttempt(ip netip.Addr) (time.Time, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	recent := s.failures[ip][:0]
-	for _, t := range s.failures[ip] {
+func (l *limiter) countAttempt(ip netip.Addr) (time.Time, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	recent := l.failures[ip][:0]
+	for _, t := range l.failures[ip] {
 		if now.Sub(t) < failureWindow {
 			recent = append(recent, t)
 		}
 	}
 	if len(recent) >= maxFailures {
-		s.failures[ip] = recent
+		l.failures[ip] = recent
 		return time.Time{}, false
 	}
-	s.failures[ip] = append(recent, now)
+	l.failures[ip] = append(recent, now)
 	return now, true
 }
 
 // forgetAttempt removes an attempt counted by countAttempt.
-func (s *Server) forgetAttempt(ip netip.Addr, attempt time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	failures := s.failures[ip]
+func (l *limiter) forgetAttempt(ip netip.Addr, attempt time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	failures := l.failures[ip]
 	for i, t := range failures {
 		if t.Equal(attempt) {
 			failures = append(failures[:i], failures[i+1:]...)
@@ -185,21 +233,15 @@ func (s *Server) forgetAttempt(ip netip.Addr, attempt time.Time) {
 		}
 	}
 	if len(failures) == 0 {
-		delete(s.failures, ip)
+		delete(l.failures, ip)
 	} else {
-		s.failures[ip] = failures
+		l.failures[ip] = failures
 	}
 }
 
 func (s *Server) internalError(w http.ResponseWriter, what string, err error) {
 	log.Printf("api: %s: %v", what, err)
 	writeError(w, http.StatusInternalServerError, "internal error")
-}
-
-// hashToken returns what the database keeps of a session cookie.
-func hashToken(value string) []byte {
-	sum := sha256.Sum256([]byte(value))
-	return sum[:]
 }
 
 func clientIP(r *http.Request) (netip.Addr, error) {

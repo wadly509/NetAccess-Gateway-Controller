@@ -1,37 +1,46 @@
 // Command netaccess-gateway runs the NetAccess WiFi gateway: DHCP and DNS,
-// firewall, captive portal and ticket sessions.
+// firewall, captive portal and ticket sessions, and the link to a controller.
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"netaccess/gateway/internal/config"
+	"netaccess/gateway/internal/controller"
 	"netaccess/gateway/internal/dnsmasq"
 	"netaccess/gateway/internal/netfw"
 	"netaccess/gateway/internal/portal"
 	"netaccess/gateway/internal/session"
 	"netaccess/gateway/internal/store"
+	"netaccess/protocol"
 )
 
 const usage = `usage:
   netaccess-gateway run [-config file]
+  netaccess-gateway adopt [-config file] -controller https://host -code code [-pin pin]
   netaccess-gateway tickets create [-config file] [-n count] [-minutes m] [-mb limit] [-down kbps] [-up kbps]
   netaccess-gateway tickets list [-config file]
 `
 
 const defaultConfig = "/etc/netaccess/gateway.json"
+
+// version is the gateway software version, sent to the controller.
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -42,6 +51,8 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		err = runGateway(os.Args[2:])
+	case "adopt":
+		err = adopt(os.Args[2:])
 	case "tickets":
 		err = tickets(os.Args[2:])
 	default:
@@ -101,6 +112,9 @@ func runGateway(args []string) error {
 	go func() { errc <- srv.ListenAndServe() }()
 	go sessions.Run(ctx, 10*time.Second)
 	log.Printf("gateway running: LAN %s on %s, WAN on %s", cfg.LANAddress, cfg.LANInterface, cfg.WANInterface)
+	if err := connectController(ctx, cfg, st); err != nil {
+		return err
+	}
 
 	select {
 	case <-ctx.Done():
@@ -112,6 +126,109 @@ func runGateway(args []string) error {
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
 	return err
+}
+
+// connectController starts the link to the controller the gateway adopted,
+// if any.
+func connectController(ctx context.Context, cfg *config.Config, st *store.Store) error {
+	id, err := st.Identity()
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		log.Print("controller: none adopted; the gateway works on its own")
+		return nil
+	case err != nil:
+		return err
+	case !id.RevokedAt.IsZero():
+		log.Print("controller: this gateway was revoked; new logins are refused until it adopts a controller again")
+		return nil
+	}
+	now, err := clock()
+	if err != nil {
+		return err
+	}
+	state := func() protocol.Heartbeat {
+		active, _ := st.ActiveSessions()
+		return controller.State(cfg.DataDir, cfg.WANInterface, len(active))
+	}
+	revoked := func() error { return st.Revoke(time.Now()) }
+	go controller.NewClient(id, version, now, state, revoked).Run(ctx)
+	return nil
+}
+
+// clock returns the clock the gateway reports to its controller.
+// NETACCESS_CLOCK_OFFSET (a Go duration, e.g. -8760h) shifts it, for tests of
+// a gateway whose clock is wrong: libfaketime cannot change the clock of a
+// static Go program, and changing the system clock would change it for the
+// whole machine.
+func clock() (func() time.Time, error) {
+	v := os.Getenv("NETACCESS_CLOCK_OFFSET")
+	if v == "" {
+		return time.Now, nil
+	}
+	offset, err := time.ParseDuration(v)
+	if err != nil {
+		return nil, fmt.Errorf("NETACCESS_CLOCK_OFFSET: %w", err)
+	}
+	log.Printf("controller: clock shifted by %v (NETACCESS_CLOCK_OFFSET)", offset)
+	return func() time.Time { return time.Now().Add(offset) }, nil
+}
+
+// adopt makes the gateway adopt a controller with the code from the
+// controller's dashboard, and keeps the identity it gets.
+func adopt(args []string) error {
+	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
+	path := fs.String("config", defaultConfig, "config file")
+	url := fs.String("controller", "", "controller address, e.g. https://192.168.1.10")
+	code := fs.String("code", "", "adoption code from the controller's dashboard")
+	pinFlag := fs.String("pin", "", "pin of the controller's own certificate, from its dashboard")
+	fs.Parse(args)
+	if *url == "" || *code == "" {
+		return errors.New("adopt: -controller and -code are required")
+	}
+	var pin string
+	if *pinFlag != "" {
+		var err error
+		if pin, err = protocol.ParsePin(*pinFlag); err != nil {
+			return fmt.Errorf("adopt: -pin: %w", err)
+		}
+	}
+
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(cfg.DataDir, "gateway.db"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	m := controller.Machine{Version: version}
+	m.Hostname, _ = os.Hostname()
+	if wan, err := net.InterfaceByName(cfg.WANInterface); err == nil {
+		m.WANMAC = wan.HardwareAddr.String()
+	}
+	id, site, err := controller.Adopt(context.Background(), *url, *code, pin, m, confirmPin)
+	if err != nil {
+		return fmt.Errorf("adopt: %w", err)
+	}
+	if err := st.SaveIdentity(id); err != nil {
+		return err
+	}
+	fmt.Printf("Adopted: this is gateway %s of site %q.\nRestart the gateway to connect: systemctl restart netaccess-gateway\n", id.GatewayID, site)
+	return nil
+}
+
+// confirmPin shows the pin of a controller the system's authorities do not
+// vouch for, and asks the admin whether the dashboard shows the same.
+func confirmPin(pin string) bool {
+	fmt.Printf("The controller's certificate is not from a public authority. Its pin is:\n  %s\n", pin)
+	fmt.Print("Is it the pin shown on the controller's dashboard? [yes/no] ")
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "yes", "y", "wi", "w":
+		return true
+	}
+	return false
 }
 
 func tickets(args []string) error {

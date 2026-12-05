@@ -1,67 +1,16 @@
 #!/usr/bin/env bash
-# End-to-end test of the gateway in one privileged container, with three
-# network namespaces:
-#   upstream  the ISP router (192.168.100.1). It owns the container's eth0,
-#             which has internet, and NATs the gateway's traffic.
-#   default   the gateway: WAN wan0 (192.168.100.2), LAN lan0 (10.10.0.1).
-#   client    a device on the LAN.
-# Needs internet access. Run with `make e2e`.
+# End-to-end test of the gateway in one privileged container, on the network
+# of test/netns.sh: the upstream router, the gateway and a client, each in its
+# own network namespace. Needs internet access. Run with `make e2e`.
 set -euo pipefail
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; echo "--- gateway log ---"; cat /tmp/gateway.log; exit 1; }
-client() { ip netns exec client "$@"; }
-upstream() { ip netns exec upstream "$@"; }
 # probe prints "<status> <redirect URL>" for a URL fetched by the client.
 probe() { client curl -s -o /dev/null -m 10 -w '%{http_code} %{redirect_url}' "$1" || true; }
 
-# WAN: the upstream namespace takes over eth0 and routes for the gateway.
-ip netns add upstream
-eth0_addr=$(ip -4 -o addr show eth0 | awk '{print $4}')
-eth0_router=$(ip route | awk '/^default/ {print $3}')
-ip link set eth0 netns upstream
-upstream ip link set lo up
-upstream ip addr add "$eth0_addr" dev eth0
-upstream ip link set eth0 up
-upstream ip route add default via "$eth0_router"
-upstream sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
-upstream nft -f - <<'EOF'
-table ip upstream {
-	chain postrouting {
-		type nat hook postrouting priority srcnat;
-		oifname "eth0" masquerade
-	}
-}
-EOF
-ip link add wan0 type veth peer name up0 netns upstream
-upstream ip addr add 192.168.100.1/24 dev up0
-upstream ip link set up0 up
-upstream ip route add 10.10.0.0/24 via 192.168.100.2 # lets test (4) aim at the LAN address
+. /netns.sh
 upstream nc -lk 192.168.100.1 8080 >/dev/null 2>&1 & # a service on the router, for test (3)
-ip addr add 192.168.100.2/24 dev wan0
-ip link set wan0 up
-ip route add default via 192.168.100.1
-
-# LAN: lan0 (gateway side) <-> eth0 in the client namespace.
-ip netns add client
-ip link add lan0 type veth peer name eth0 netns client
-client ip link set lo up
-client ip link set eth0 up
-# `ip netns exec` mounts this over /etc/resolv.conf inside the namespace.
-mkdir -p /etc/netns/client /etc/netaccess
-touch /etc/netns/client/resolv.conf
-
-cat > /etc/netaccess/gateway.json <<EOF
-{
-  "wan_interface": "wan0",
-  "lan_interface": "lan0",
-  "lan_address": "10.10.0.1/24",
-  "dhcp_start": "10.10.0.100",
-  "dhcp_end": "10.10.0.200",
-  "walled_garden": ["wikipedia.org"],
-  "block_tethering": true
-}
-EOF
 netaccess-gateway run >/tmp/gateway.log 2>&1 &
 sleep 2
 

@@ -17,10 +17,14 @@ import (
 
 type fakeSessions struct {
 	code     string // the only valid code
+	revoked  bool   // the gateway was revoked
 	loggedIn map[netip.Addr]bool
 }
 
 func (f *fakeSessions) Login(code string, ip netip.Addr, mac net.HardwareAddr) error {
+	if f.revoked {
+		return session.ErrGatewayRevoked
+	}
 	if code != f.code {
 		return session.ErrInvalidTicket
 	}
@@ -76,6 +80,19 @@ func TestLogin(t *testing.T) {
 	w = do(s, http.MethodGet, "http://10.10.0.1/", "")
 	if !strings.Contains(w.Body.String(), "Ou konekte") || !strings.Contains(w.Body.String(), "60 minit") {
 		t.Fatalf("status page after login:\n%s", w.Body)
+	}
+}
+
+func TestLoginRevokedGateway(t *testing.T) {
+	sessions := &fakeSessions{code: "ABCD2345", revoked: true, loggedIn: map[netip.Addr]bool{}}
+	lookupMAC := func(netip.Addr) (net.HardwareAddr, error) { return net.ParseMAC("02:00:00:00:00:0a") }
+	s := New(netip.MustParseAddr("10.10.0.1"), sessions, lookupMAC)
+	w := do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"ABCD2345"}}.Encode())
+	if !strings.Contains(w.Body.String(), "Gateway sa a pa aktive.") {
+		t.Fatalf("login on a revoked gateway: page does not say so:\n%s", w.Body)
+	}
+	if n := len(s.failures[netip.MustParseAddr("10.10.0.100")]); n != 1 {
+		t.Fatalf("%d failures counted, want 1", n)
 	}
 }
 

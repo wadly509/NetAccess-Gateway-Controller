@@ -9,7 +9,10 @@ build:
 test:
 	go test ./...
 
-# Runs Postgres and the controller in Docker, and tests them with test/e2e.sh.
+# Runs Postgres, the controller and a gateway in Docker, and tests them with
+# test/e2e.sh. The gateway uses the image of its own end-to-end test.
 e2e-controller: build
+	$(MAKE) -C ../gateway build ARCH=$(ARCH)
 	docker build -q -t netaccess-controller-e2e -f test/Dockerfile .
+	docker build -q -t netaccess-gateway-e2e -f ../gateway/test/Dockerfile ../gateway
 	bash test/e2e.sh

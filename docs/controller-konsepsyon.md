@@ -1,6 +1,6 @@
 # NetAccess Controller: dokiman konsepsyon
 
-> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 fèt (seksyon 7).
+> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 ak 1 fèt (seksyon 7).
 > **Baz:** Gateway MVP a (`gateway/`, commit `59c0e7f`).
 
 **Sa ki chanje nan vèsyon 2:**
@@ -72,7 +72,7 @@ Prensip yo:
 - Apre n echèk youn dèyè lòt, gateway la tann yon tan o aza ant 0 ak min(60 s, 2ⁿ s) ("full jitter").
 - n retounen a 0 lè yon koneksyon rete ouvè plis pase 60 s.
 - Tan o aza a anpeche tout gateway yo rekonekte an menm tan lè kontwolè a rekòmanse.
-- Si kontwolè a reponn `401` (token anile oswa enkonu), gateway la pase an eta "anile" (2.3), epi l eseye ankò sèlman yon fwa pa è.
+- Si kontwolè a reponn `401` (token anile oswa enkonu), gateway la pase an eta "anile" (2.3). Li efase token li, kidonk li sispann eseye: fòk li adopte ankò.
 
 ### 1.3 Detekte yon koneksyon mouri
 
@@ -122,7 +122,10 @@ Nan cloud: `"tls": "acme"`, `"hosts": ["ctrl.example.com"]`, ak `"acme_email"`.
   2. Si sètifika a pa soti nan yon CA piblik, li montre anprent li resevwa a epi l mande konfimasyon.
   3. Admin nan konpare l ak anprent ki sou dashboard la.
   4. Gateway la voye kòd la sèlman apre "wi".
-- **Apre adopsyon an.** Gateway la sere anprent lan nan idantite l (2.1). Nan chak koneksyon, li verifye anprent lan olye CA a ak non an (yon IP pa gen non pou verifye).
+- **Apre adopsyon an.** Gateway la sere anprent lan nan idantite l (2.1). Nan chak koneksyon, li konpare **sèlman** SHA-256 kle piblik sètifika a ak anprent ki sere a:
+  - li pa verifye CA a;
+  - li pa verifye non an: yon IP pa gen non pou verifye;
+  - li pa verifye dat sètifika a (`NotBefore`, `NotAfter`): yon Pi san RTC ka gen yon lè ki fo pa plizyè mwa oswa plizyè ane.
 - **Poukisa anprent lan pa nan kòd 8 karaktè a?** Yon anprent ki an sekirite bezwen omwen 128 bit (26 karaktè). Sa twò long pou tape, e kòmand lan kopye kanmenm.
 - **Backup.** Fòk ou sove `data_dir` kontwolè a ansanm ak Postgres. Si kle a pèdi, tout gateway yo dwe adopte ankò.
 - **Mòd cloud.** Pa gen anprent: Let's Encrypt chanje kle a lè l renouvle sètifika a, e sa ta kraze anprent lan.
@@ -670,7 +673,7 @@ Menm fonksyon an nan pake `protocol` la, kidonk gateway la ak kontwolè a dakò 
 | `tickets` | `revoked`, `bytes_elsewhere`, `seconds_elsewhere`, `replaced_at` | Soti nan `tickets.sync` (4.4) |
 | `tickets` | `finished_at` | Netwayaj (4.8) |
 | `sessions` | `uid`, `seconds` | UUID pou kontwolè a, tan konekte |
-| `controller` (nouvo) | `gateway_id`, `controller_url`, `token`, `pin`, `config_rev`, `tickets_rev` | Idantite (2.1) |
+| `controller` (nouvo) | `gateway_id`, `controller_url`, `token`, `pin`, `config_rev`, `tickets_rev`, `revoked_at` | Idantite (2.1). `revoked_at` kenbe eta "anile" a (2.3) apre yon rekòmansman. |
 | `config` (nouvo) | `rev`, `data` (JSON) | Dènye `config.push` |
 | `outbox` (nouvo) | | 3.5 |
 
@@ -721,8 +724,10 @@ CREATE TABLE gateways (
 	config_rev          bigint NOT NULL DEFAULT 0, -- last config.ack with ok
 	tickets_rev         bigint NOT NULL DEFAULT 0, -- last tickets.ack
 	version             text,
+	hostname            text,    -- sent at adoption, to recognize the machine
+	wan_mac             macaddr, -- idem
 	last_seen_at        timestamptz,
-	clock_skew_ms       integer,
+	clock_skew_ms       bigint, -- a clock years off overflows an integer
 	last_heartbeat      jsonb, -- data of the latest heartbeat, for the dashboard
 	adopted_at          timestamptz,
 	revoked_at          timestamptz,
@@ -828,6 +833,7 @@ CREATE TABLE user_sessions (
 
 Nòt:
 
+- **Migrasyon yo.** Modèl sa a se rezilta tout migrasyon yo (`controller/internal/store/migrations`). `0002` (Etap 1) mete `clock_skew_ms` an `bigint` epi l ajoute `hostname` ak `wan_mac`.
 - **Yon sèl òganizasyon (desizyon K8).** MVP a mache ak yon sèl òganizasyon, san enskripsyon piblik. `netaccess-controller admin create` kreye òganizasyon an ak premye `owner` la. Tab `organizations` la rete, e chak requêt toujou filtre pa `organization_id`, pou nou ka vann NetAccess bay lòt operatè pita san refè modèl la.
 - **Wòl yo.**
   - `seller` ka kreye ak enprime pakèt tikè, epi wè sesyon yo.
@@ -843,7 +849,7 @@ Nòt:
 - **Pakèt yo.** `ticket_batches` di ki moun ki kreye chak pakèt, konbyen tikè li genyen, ak si li deja enprime. `printed_at` se premye fwa yon moun louvri paj enprime a. Chak enpresyon ekri tou nan `audit_log`.
 - **Plan yo chanje.** Lè yon plan chanje, `config_rev` tout sit òganizasyon an ogmante, paske plan yo nan `config.push`.
 - **Audit.** Chak aksyon yon `owner`, `admin` oswa `seller` ekri yon liy `audit_log` nan menm tranzaksyon ak aksyon an: yon aksyon pa ka fèt san trase.
-  - Aksyon yo: `user.login`, `ticket_batch.create`, `ticket_batch.print`, `ticket.revoke`, `plan.create`, `plan.update`, `site.update`, `gateway.add`, `gateway.revoke`, `user.create`, `user.update`.
+  - Aksyon yo: `user.login`, `ticket_batch.create`, `ticket_batch.print`, `ticket.revoke`, `plan.create`, `plan.update`, `site.create`, `site.update`, `gateway.add`, `gateway.revoke`, `user.create`, `user.update`.
   - Login ki echwe yo pa nan `audit_log` (pa toujou gen yon `user_id`), men yo gen pwòp limit tantativ yo.
 - **Retansyon (desizyon K9).** Yon travay chak jou efase sesyon ki fini depi plis pase **90 jou**, si tikè yo a fini tou. MAC yo se done pèsonèl.
   - `usage` (pa gen MAC), `tickets` ak `audit_log` rete.
@@ -857,13 +863,13 @@ Nòt:
 | Pati | Chwa | Rezon | Sa nou pa pran |
 |---|---|---|---|
 | Backend | Go, menm vèsyon ak gateway la | Gateway la ak kontwolè a pataje tip mesaj yo ak règ "tikè fini" an (pake `protocol`). Yon sèl binè estatik, menm zouti (`go test`, `make`). | Node/TypeScript: nou t ap gen pou ekri chak mesaj de fwa |
-| HTTP | `net/http` stdlib (ServeMux ak metòd ak paramèt, depi Go 1.22) | Pa bezwen framework | Gin, Echo, Chi |
+| HTTP | `net/http` stdlib (ServeMux ak metòd ak paramèt, depi Go 1.22). Sèvè a gen `ReadHeaderTimeout` 10 s, `ReadTimeout` 30 s ak `IdleTimeout` 2 min, men pa gen `WriteTimeout`. | Pa bezwen framework. Limit lekti yo pwoteje API a kont kliyan ki twò dousman. WebSocket gateway yo rete louvri: `net/http` retire limit yo sou yon koneksyon WebSocket pran. | Gin, Echo, Chi |
 | WebSocket | `github.com/coder/websocket` | Ti bibliyotèk ki mache ak `context`, e yo kenbe l ajou (se ansyen `nhooyr.io/websocket` la) | gorilla/websocket: API pi ansyen, san `context` |
 | Baz done | Postgres 17 (vèsyon Debian 13 la), driver `jackc/pgx/v5` | Done relasyonèl, tranzaksyon pou fizyon tikè yo, lock ranje pou `rev`, anpil gateway k ap ekri an menm tan. Menm baz done a nan tout mòd enstalasyon yo. | SQLite: yon sèl ekriven alafwa, e nou t ap gen de kòd baz done pou kenbe |
 | Migrasyon | Fichye SQL nimewote, nan binè a (`embed`), ak yon ti runner. Li aplike yo nan yon sèl tranzaksyon, anba yon advisory lock, epi l note yo nan `schema_migrations`. | Pa gen depandans. Lock la anpeche sèvè a ak `admin create` migre an menm tan. | goose, golang-migrate |
 | Requêt | SQL ekri alamen ak pgx | Senp e klè | ORM; sqlc ka vini pita |
 | Dashboard (desizyon K6) | Go `html/template` + htmx, nan binè a (`embed`) | Yon sèl binè, pa gen Node. Paj yo lejè sou 3G/4G. Tèks Kreyòl yo dirèkteman nan template yo. API JSON la rete pwòp pou yon app mobil pita. | Next.js/React |
-| Modpas | argon2id (`golang.org/x/crypto/argon2`) | Estanda jodi a | bcrypt |
+| Modpas | argon2id (`golang.org/x/crypto/argon2`), maksimòm 4 verifikasyon an paralèl | Estanda jodi a. Chak verifikasyon pran 19 MiB, kidonk yon semafò anpeche yon pakèt login fè yon Pi manke memwa. | bcrypt |
 | Sesyon dashboard | Cookie `HttpOnly; Secure; SameSite=Lax`, ak yon tab `user_sessions` | Nou ka dekonekte yon moun nenpòt ki lè | JWT: pi difisil pou anile |
 | TLS | Nan binè a: `autocert` (Let's Encrypt) nan cloud, sètifika pa l ak anprent an lokal (1.5) | Menm binè a nan tout mòd yo. Pa gen Caddy pou enstale sou yon Raspberry Pi. | Caddy devan kontwolè a: yon pwogram anplis, e li pa rezoud mòd lokal la |
 | Deplwaman | Binè estatik + systemd. Nan cloud, yon imaj Docker tou. | Menm binè a sou yon VPS, sou yon PC nan sit la, oswa sou yon Pi (arm64) | — |
@@ -891,13 +897,18 @@ rezo Docker "netaccess-e2e"
 ```
 
 - **Wout la.** Gateway la rive sou kontwolè a atravè netns `upstream` la (NAT), menm jan ak yon vrè gateway dèyè CGNAT. Pa gen okenn wout soti nan kontwolè a pou rive sou gateway la.
+  - Konteynè gateway la itilize menm rezo ak tès gateway la (`gateway/test/netns.sh`).
+  - Rezo Docker la gen adrès fiks (`10.231.77.0/24`), e kontwolè a sou `.10`. Konsa kontwolè a kenbe menm adrès la apre yon rekòmansman.
 - **TLS.**
   - Pa defo, kontwolè e2e a an mòd lokal (`"tls": "self"`), e gateway la pin anprent li.
-  - Yon tès separe kouri mòd cloud ak yon CA tès: gateway la fè CA sa a konfyans atravè `SSL_CERT_FILE` (Go li l sou Linux).
+  - Yon tès separe kouri mòd cloud ak yon CA tès: gateway la fè CA sa a konfyans atravè `SSL_CERT_FILE` (Go li l sou Linux). Kontwolè a rete an mòd `self`, men li sèvi yon sètifika CA tès la siyen: mòd `self` sèvi sètifika ki akote kle a si l fèt pou menm `hosts` yo.
   - `autocert` li menm (Let's Encrypt) teste alamen sou VPS la.
+- **Lè gateway la.** `NETACCESS_CLOCK_OFFSET` (yon dire Go, pa egzanp `-8760h`) deplase lè gateway la bay kontwolè a (`hello`, heartbeat, verifikasyon TLS). Nou pa ka itilize lòt fason yo:
+  - `libfaketime` pa chanje lè yon pwogram Go estatik, paske Go li lè a san pase pa libc;
+  - `date` ta chanje lè tout VM Colima a, ansanm ak kontwolè a ak lòt konteynè yo.
 - **Koupe kontwolè a.** Yon règ `nft` nan netns `upstream` la bloke sèlman IP kontwolè a. Entènèt la rete.
 - **API a.** Script tès la itilize API kontwolè a ak `curl`. Premye admin nan kreye ak `netaccess-controller admin create`.
-- **Zouti.** Imaj tès gateway la jwenn `sqlite3`, pou tès netwayaj yo ka chanje dat nan baz done a.
+- **Zouti.** Imaj tès gateway la jwenn `sqlite3`, pou tès yo ka li baz done gateway la (token an nan Etap 1) epi chanje dat ladan l (netwayaj, Etap 2).
 - **Kòmand lan.** `make e2e-controller` nan `controller/` kouri tès yo. Li itilize yon script `docker run`, kidonk li pa bezwen Docker Compose.
 - **Kondisyon pou fini yon etap.** `make test`, ansyen `make e2e` gateway la ak `make e2e-controller` dwe pase. Chak etap gen pwòp commit li.
 
@@ -924,10 +935,19 @@ rezo Docker "netaccess-e2e"
    Ak move modpas: 401.
 4. Anprent `pin` lan se anprent sètifika kontwolè a sèvi a, e `tls.key` gen mòd 600. Anprent lan pa chanje apre yon rekòmansman.
 
-### Etap 1: Adopsyon, TLS, koneksyon, heartbeat, anile
+### Etap 1: Adopsyon, TLS, koneksyon, heartbeat, anile (fèt)
 
-- **Gateway:** CLI `adopt` (ak `-pin` ak TOFU), idantite nan SQLite, kliyan WebSocket, verifikasyon anprent, backoff, heartbeat.
-- **Kontwolè:** mòd TLS `acme` (`self` la fèt nan Etap 0), `POST /v1/adopt`, hub WebSocket, `last_seen_at`, eta online/offline, anile.
+- **Gateway:**
+  - CLI `adopt` (ak `-pin` ak TOFU) ak idantite nan SQLite (tab `controller`);
+  - kliyan WebSocket ak backoff, `hello` ak heartbeat;
+  - verifikasyon anprent: sèlman SHA-256 kle piblik la, san dat ni non (1.5);
+  - eta "anile" ki rete apre yon rekòmansman, ak mesaj portal "Gateway sa a pa aktive.".
+- **Kontwolè:**
+  - mòd TLS `acme` (`self` la fèt nan Etap 0);
+  - API: `POST /v1/sites`, `POST /v1/sites/{id}/gateways` (kòd, anprent ak kòmand `adopt`), `GET /v1/gateways/{id}`, `POST /v1/gateways/{id}/revoke`, `POST /v1/adopt` (limit 5 kòd enkonu pa minit pa IP, apa limit login nan);
+  - hub WebSocket: `last_seen_at`, dènye heartbeat, `clock_skew_ms`, eta online/offline, kòd 4001, 4002 ak 4003;
+  - limit tan sèvè HTTP a, ak maksimòm 4 verifikasyon argon2 an paralèl (6).
+- **Pake `protocol`:** `Pin` ak `ParsePin` (gateway la ak kontwolè a kalkile anprent lan menm jan), alfabè kòd yo, repons `error` pou yon mesaj ki pa valid.
 - Nan etap sa a, gateway la toujou kreye tikè lokal (pou tès login yo). Efase ak bloke tikè lokal yo vini nan etap 2.
 
 **Tès e2e, mòd lokal (anprent):**
@@ -952,8 +972,12 @@ rezo Docker "netaccess-e2e"
 9. Apre "Anile":
    - koneksyon an fèmen ak kòd 4001, e rekoneksyon an jwenn 401;
    - sesyon aktif la kontinye;
-   - yon nouvo login jwenn "Gateway sa a pa aktive.";
+   - yon nouvo login jwenn "Gateway sa a pa aktive.", menm apre gateway la rekòmanse;
    - `audit_log` gen `gateway.revoke`.
+10. **Lè 1 ane an reta:**
+    - gateway la rekòmanse ak `NETACCESS_CLOCK_OFFSET=-8760h` (7.1), epi l konekte ak anprent lan;
+    - kontwolè a montre `clock_skew_ms` ≈ −1 ane;
+    - WebSocket la rete louvri apre `ReadTimeout` 30 s sèvè a, ak yon heartbeat chak 30 s.
 
 ### Etap 2: Tikè (`tickets.sync`, plan, pakèt, netwayaj)
 
@@ -1071,6 +1095,17 @@ E2E a gen 2 konteynè gateway nan menm sit la, chak ak pwòp kliyan li.
   - sesyon;
   - grafik done pa è;
   - `audit_log`.
+- **Logout:** `POST /v1/logout` efase liy `user_sessions` la epi l efase cookie a.
+- **Netwayaj `user_sessions`:** travay chak jou retansyon an (5) efase sesyon dashboard ki ekspire yo.
+- **Avètisman sètifika navigatè a an mòd lokal.** Navigatè a pa konnen sètifika kontwolè a fè pou tèt li, kidonk li montre yon avètisman. De solisyon posib:
+
+  | | **A. Paj ki eksplike verifikasyon an** (rekòmande pou MVP a) | **B. CA lokal pou enstale yon sèl fwa** |
+  |---|---|---|
+  | Kijan | Admin nan aksepte avètisman an yon fwa pa navigatè, apre l fin konpare anprent lan. `netaccess-controller pin -browser` bay anprent sètifika a an egzadesimal (`AB:CD:…`), fòma navigatè yo montre a. Yon paj nan dokimantasyon an montre kote pou jwenn li nan Chrome, Firefox ak Safari. | Kontwolè a kreye yon ti CA nan `data_dir`, li siyen sètifika l ak li, epi dashboard la ofri `ca.crt` pou telechaje. Admin nan enstale l yon fwa sou chak aparèy. |
+  | Avantaj | Anyen pou enstale. Mache sou tout aparèy. Anprent gateway yo pa chanje. | Pa gen avètisman ankò sou aparèy kote CA a enstale. Anprent gateway yo pa chanje: se kle sèvè a yo pin. |
+  | Pwoblèm | Avètisman an tounen sou chak nouvo navigatè. Kèk moun ap aksepte l san konpare. | Enstale yon CA difisil sou telefòn: Android montre "rezo a ka siveye", e iOS mande yon dezyèm etap nan Paramèt. Si yon moun vòlè kle CA a, li ka siyen sètifika pou nenpòt sit sou aparèy sa yo. Pou limite risk sa a, CA a ta gen "Name Constraints" sèlman pou `hosts` kontwolè a. |
+
+  Nou rekòmande A pou MVP a: li senp, e kontwolè a gen sèlman kèk admin. B ka vini pita si yon operatè gen anpil aparèy admin. Yon sit ki gen entènèt ka itilize mòd cloud la tou, san avètisman.
 - Etap 1 a 6 bati API a. Dashboard la vini sou yon API ki deja estab e ki deja teste.
 
 **Tès e2e** (HTTP, ak `curl`):
@@ -1079,6 +1114,9 @@ E2E a gen 2 konteynè gateway nan menm sit la, chak ak pwòp kliyan li.
 3. Yon `seller` ka kreye ak enprime yon pakèt, men li jwenn 403 sou "Anile gateway".
 4. Premye fwa paj enprime a louvri, li mete `printed_at`, e `audit_log` gen `ticket_batch.print`. Paj la gen kòd tikè yo.
 5. Paj gateway la montre menm anprent ak `adopt`.
+6. Apre logout, cookie a pa mache ankò (401), e liy `user_sessions` la pa la ankò.
+7. Yon sesyon dashboard ekspire chanje dat nan Postgres. Apre travay netwayaj la, li pa la ankò, men yon sesyon ki toujou valid rete.
+8. `netaccess-controller pin -browser` bay menm anprent ak sètifika `openssl s_client` resevwa a.
 
 Tès nan navigatè (Playwright) ka vini pita si nou bezwen yo.
 

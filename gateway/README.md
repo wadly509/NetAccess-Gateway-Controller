@@ -1,7 +1,7 @@
 # NetAccess Gateway
 
 Pwogram Go ki kouri sou machin Linux ki ant entènèt la (WAN) ak rezo WiFi kliyan yo (LAN).
-Vèsyon sa a (MVP) mache poukont li, san Controller: tikè yo kreye epi kenbe lokalman nan SQLite.
+Li mache poukont li, ak tikè lokal nan SQLite. Depi vèsyon 0.2.0, li ka adopte yon NetAccess Controller (gade [Kontwolè](#kontwolè) pi ba).
 
 ## Sa l fè
 
@@ -22,6 +22,7 @@ Vèsyon sa a (MVP) mache poukont li, san Controller: tikè yo kreye epi kenbe lo
 - **Kontaj done**: kontè nftables pou chak kliyan, li chak 10 segonn epi sove nan baz done a.
 - **Blokaj pataj koneksyon** (`block_tethering`): pake ki gen TTL ki pa 64 oswa 128 (sa vle di yo pase nan yon lòt routè, tankou hotspot yon telefòn) bloke.
 - **Rekòmanse**: si gateway la rekòmanse, sesyon ki te aktif yo retounen otomatikman.
+- **Kontwolè**: apre adopsyon, gateway la ouvri yon WebSocket TLS ak kontwolè a epi l kenbe l louvri (heartbeat chak 30 s, rekoneksyon ak backoff). Login kliyan yo pa janm tann kontwolè a.
 
 ## Devlopman (sou Mac la)
 
@@ -65,6 +66,21 @@ Pou konekte VM Gateway la ak VM Kliyan an sou yon rezo LAN prive, gade [docs/utm
    sudo systemctl enable --now netaccess-gateway
    journalctl -u netaccess-gateway -f
    ```
+
+## Kontwolè
+
+Paj **Ajoute gateway** kontwolè a (oswa API a) bay kòmand adopsyon an. Kouri l sou gateway la, epi rekòmanse gateway la:
+
+```sh
+sudo netaccess-gateway adopt -controller https://192.168.1.10 -code 7KQM-2XPA -pin M3QX-7KA2-…
+sudo systemctl restart netaccess-gateway
+```
+
+- **Ak `-pin`** (kontwolè lokal ak sètifika pa l): gateway la verifye anprent kle kontwolè a anvan l voye kòd la. Apre sa, nan chak koneksyon, li konpare sèlman anprent kle a: li pa gade ni dat sètifika a ni non an, paske lè yon Pi san RTC ka fo.
+- **San `-pin`**: si sètifika a soti nan yon CA piblik (kontwolè nan cloud), adopsyon an fèt san kesyon. Sinon, `adopt` montre anprent lan epi l mande `yes/no`: konpare l ak anprent ki sou dashboard la anvan w reponn.
+- Idantite a (token, anprent) nan `gateway.db`. Si w efase baz done a, fòk ou adopte ankò.
+- **Anile**: lè kontwolè a anile gateway la, gateway la efase token li, sesyon aktif yo kontinye, men tout nouvo login jwenn "Gateway sa a pa aktive.", menm apre yon rekòmansman. Yon nouvo `adopt` retire eta sa a.
+- Nan vèsyon sa a, tikè yo toujou lokal (`tickets create`). Tikè kontwolè a vini nan Etap 2 ([docs/controller-konsepsyon.md](../docs/controller-konsepsyon.md), seksyon 7).
 
 ## Tikè
 
