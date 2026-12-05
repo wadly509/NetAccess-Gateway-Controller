@@ -50,3 +50,15 @@ func TestRulesetTethering(t *testing.T) {
 		t.Fatal("TTL rule missing with block_tethering on")
 	}
 }
+
+func TestRulesetWANSSH(t *testing.T) {
+	f := &Firewall{wan: "wan0", lan: "lan0"}
+	const rule = `iifname "wan0" tcp dport 22 accept`
+	if strings.Contains(f.renderRuleset(), rule) {
+		t.Fatal("SSH open on the WAN with wan_ssh off")
+	}
+	f.wanSSH = true
+	if !strings.Contains(f.renderRuleset(), rule) {
+		t.Fatal("SSH rule missing with wan_ssh on")
+	}
+}

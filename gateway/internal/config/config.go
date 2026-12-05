@@ -25,6 +25,7 @@ type Config struct {
 	WalledGarden   []string `json:"walled_garden"` // domains clients can resolve before logging in
 	DataDir        string   `json:"data_dir"`
 	BlockTethering bool     `json:"block_tethering"`
+	WANSSH         bool     `json:"wan_ssh"` // accept SSH (tcp 22) from the WAN
 
 	LANPrefix netip.Prefix `json:"-"` // parsed from LANAddress
 }

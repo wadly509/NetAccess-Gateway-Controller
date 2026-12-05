@@ -59,6 +59,7 @@ Trafik la pa janm kite Mac la, e macOS pa wè l kòm yon rezo, kidonk pa gen DHC
    ```
 5. Mete non sa a nan `lan_interface` nan `/etc/netaccess/gateway.json`, epi mete non kat Shared Network la nan `wan_interface`.
    **Pa** konfigire kat LAN nan nan `/etc/network/interfaces`: se gateway la ki mete `10.10.0.1/24` sou li.
+   Si w vle konekte pa SSH depi Mac la, mete `"wan_ssh": true`: gateway la bloke tout lòt koneksyon ki soti sou WAN an.
    Apre sa: `sudo systemctl restart netaccess-gateway`.
 
 ### 1.2 VM Kliyan

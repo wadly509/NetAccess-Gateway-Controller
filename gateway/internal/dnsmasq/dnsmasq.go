@@ -60,6 +60,8 @@ func CaptiveConfig(cfg *config.Config) string {
 		for _, server := range cfg.DNSUpstream {
 			fmt.Fprintf(&b, "server=/%s/%s\n", domain, server)
 		}
+		// The firewall lets clients that are not logged in reach these addresses.
+		fmt.Fprintf(&b, "nftset=/%s/4#inet#netaccess#walled_garden\n", domain)
 	}
 	return b.String()
 }

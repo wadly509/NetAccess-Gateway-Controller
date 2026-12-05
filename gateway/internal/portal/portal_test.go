@@ -76,3 +76,27 @@ func TestLogin(t *testing.T) {
 		t.Fatalf("status page after login:\n%s", w.Body)
 	}
 }
+
+func TestLoginRateLimit(t *testing.T) {
+	s := newServer()
+	now := time.Unix(1_800_000_000, 0)
+	s.now = func() time.Time { return now }
+	login := func(code string) *httptest.ResponseRecorder {
+		return do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {code}}.Encode())
+	}
+	for i := range 5 {
+		if w := login("WRONG234"); !strings.Contains(w.Body.String(), "Kòd sa a pa bon.") {
+			t.Fatalf("wrong code %d: page does not show the error:\n%s", i+1, w.Body)
+		}
+	}
+	// The 6th attempt within the minute is refused, even with the right code.
+	for _, code := range []string{"WRONG234", "ABCD2345"} {
+		if w := login(code); !strings.Contains(w.Body.String(), "Twòp kòd") {
+			t.Fatalf("attempt with %s after 5 failures was not blocked:\n%s", code, w.Body)
+		}
+	}
+	now = now.Add(time.Minute)
+	if w := login("ABCD2345"); w.Code != http.StatusSeeOther {
+		t.Fatalf("right code a minute later: status %d, want 303", w.Code)
+	}
+}

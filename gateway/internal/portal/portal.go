@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 
 	"netaccess/gateway/internal/session"
@@ -26,10 +27,14 @@ type Server struct {
 	lanIP     netip.Addr
 	sessions  Sessions
 	lookupMAC func(netip.Addr) (net.HardwareAddr, error)
+	now       func() time.Time
+
+	mu       sync.Mutex
+	failures map[netip.Addr][]time.Time // recent failed logins per IP
 }
 
 func New(lanIP netip.Addr, sessions Sessions, lookupMAC func(netip.Addr) (net.HardwareAddr, error)) *Server {
-	return &Server{lanIP: lanIP, sessions: sessions, lookupMAC: lookupMAC}
+	return &Server{lanIP: lanIP, sessions: sessions, lookupMAC: lookupMAC, now: time.Now, failures: map[netip.Addr][]time.Time{}}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +72,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const msgFailed = "Gen yon pwoblèm. Eseye ankò."
 
+// Each IP may fail to log in maxFailures times per failureWindow, which makes
+// guessing ticket codes impractical.
+const (
+	maxFailures   = 5
+	failureWindow = time.Minute
+)
+
 func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
+	if s.blocked(ip) {
+		s.render(w, ip, "Twòp kòd ki pa bon. Tann 1 minit epi eseye ankò.")
+		return
+	}
 	mac, err := s.lookupMAC(ip)
 	if err != nil {
 		log.Printf("portal: %v", err)
@@ -79,15 +95,44 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
 	case err == nil:
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	case errors.Is(err, session.ErrInvalidTicket):
+		s.recordFailure(ip)
 		s.render(w, ip, "Kòd sa a pa bon.")
 	case errors.Is(err, session.ErrTicketExpired):
+		s.recordFailure(ip)
 		s.render(w, ip, "Tikè sa a ekspire.")
 	case errors.Is(err, session.ErrQuotaExceeded):
+		s.recordFailure(ip)
 		s.render(w, ip, "Tikè sa a fin itilize tout done li.")
 	default:
 		log.Printf("portal: login from %s: %v", ip, err)
 		s.render(w, ip, msgFailed)
 	}
+}
+
+// blocked reports whether ip has used up its failed logins, and forgets the
+// failures older than failureWindow.
+func (s *Server) blocked(ip netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	recent := s.failures[ip][:0]
+	for _, t := range s.failures[ip] {
+		if now.Sub(t) < failureWindow {
+			recent = append(recent, t)
+		}
+	}
+	if len(recent) == 0 {
+		delete(s.failures, ip)
+	} else {
+		s.failures[ip] = recent
+	}
+	return len(recent) >= maxFailures
+}
+
+func (s *Server) recordFailure(ip netip.Addr) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures[ip] = append(s.failures[ip], s.now())
 }
 
 type pageData struct {

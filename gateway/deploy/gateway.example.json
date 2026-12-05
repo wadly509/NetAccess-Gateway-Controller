@@ -8,5 +8,6 @@
   "dns_upstream": ["1.1.1.1", "8.8.8.8"],
   "walled_garden": [],
   "data_dir": "/var/lib/netaccess",
-  "block_tethering": true
+  "block_tethering": true,
+  "wan_ssh": false
 }

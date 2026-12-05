@@ -21,6 +21,7 @@ func TestCaptiveConfig(t *testing.T) {
 		"local=/#/",
 		"server=/wikipedia.org/1.1.1.1",
 		"server=/wikipedia.org/8.8.8.8",
+		"nftset=/wikipedia.org/4#inet#netaccess#walled_garden",
 	} {
 		if !strings.Contains(conf, line+"\n") {
 			t.Errorf("missing %q in:\n%s", line, conf)

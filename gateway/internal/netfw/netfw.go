@@ -27,6 +27,7 @@ type Firewall struct {
 	wan, lan       string
 	lanAddress     netip.Prefix
 	blockTethering bool
+	wanSSH         bool
 }
 
 func New(cfg *config.Config) *Firewall {
@@ -35,6 +36,7 @@ func New(cfg *config.Config) *Firewall {
 		lan:            cfg.LANInterface,
 		lanAddress:     cfg.LANPrefix,
 		blockTethering: cfg.BlockTethering,
+		wanSSH:         cfg.WANSSH,
 	}
 }
 
@@ -74,6 +76,11 @@ table inet netaccess {
 		flags dynamic,timeout
 		timeout 1m
 	}
+	# Addresses of walled garden domains, added by the captive resolver
+	# (dnsmasq nftset) when it resolves them.
+	set walled_garden {
+		type ipv4_addr
+	}
 
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
@@ -82,15 +89,26 @@ table inet netaccess {
 		iifname "{{.LAN}}" ip saddr . ether saddr @authorized meta l4proto { tcp, udp } th dport 53 redirect to :53
 		iifname "{{.LAN}}" ip saddr . ether saddr @authorized return
 		iifname "{{.LAN}}" meta l4proto { tcp, udp } th dport 53 redirect to :{{.CaptiveDNS}}
+		iifname "{{.LAN}}" ip daddr @walled_garden tcp dport 80 return
 		# The captive resolver already points every name at the portal; this
 		# catches clients that connect to an IP directly. The portal answers
 		# the OS connectivity checks with a redirect, which makes phones open it.
 		iifname "{{.LAN}}" tcp dport 80 redirect to :80
 	}
 
+	# Everything except the LAN and loopback, including the WAN, only gets
+	# replies to the gateway's own connections.
 	chain input {
-		type filter hook input priority filter; policy accept;
-		iifname != "{{.LAN}}" accept
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		iifname "{{.LAN}}" jump input_lan
+		ct state established,related accept
+{{- if .WANSSH}}
+		iifname "{{.WAN}}" tcp dport 22 accept
+{{- end}}
+	}
+
+	chain input_lan {
 		# Before the conntrack rule, so a flood on one flow is limited too.
 		meta l4proto { tcp, udp } th dport {{.CaptiveDNS}} update @dns_limit { ip saddr limit rate over 10/second burst 50 packets } drop
 		ct state established,related accept
@@ -106,8 +124,14 @@ table inet netaccess {
 
 	chain forward {
 		type filter hook forward priority filter; policy drop;
+		# Clients may not reach private networks behind the WAN, such as the
+		# upstream router or other customers behind a carrier-grade NAT.
+		iifname "{{.LAN}}" oifname "{{.WAN}}" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject with icmpx admin-prohibited
 		iifname "{{.LAN}}" oifname "{{.WAN}}" ip saddr . ether saddr @authorized jump from_client
 		iifname "{{.WAN}}" oifname "{{.LAN}}" ip daddr @authorized_ip ct state established,related jump to_client
+		# Before login, only the walled garden is reachable, over HTTP and HTTPS.
+		iifname "{{.LAN}}" oifname "{{.WAN}}" ip daddr @walled_garden tcp dport { 80, 443 } accept
+		iifname "{{.WAN}}" oifname "{{.LAN}}" ip saddr @walled_garden tcp sport { 80, 443 } ct state established,related accept
 		# Refuse quickly instead of dropping, so devices detect the portal without waiting for timeouts.
 		iifname "{{.LAN}}" tcp dport 443 reject with tcp reset
 		iifname "{{.LAN}}" reject with icmpx admin-prohibited
@@ -143,7 +167,8 @@ func (f *Firewall) renderRuleset() string {
 		LAN, WAN       string
 		CaptiveDNS     int
 		BlockTethering bool
-	}{f.lan, f.wan, config.CaptiveDNSPort, f.blockTethering})
+		WANSSH         bool
+	}{f.lan, f.wan, config.CaptiveDNSPort, f.blockTethering, f.wanSSH})
 	return b.String()
 }
 

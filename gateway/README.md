@@ -9,9 +9,13 @@ Vèsyon sa a (MVP) mache poukont li, san Controller: tikè yo kreye epi kenbe lo
   - **Rezolvè nòmal** (pò 53, ak DHCP): pou kliyan ki konekte.
   - **Rezolvè captive** (pò 5300): pou kliyan ki poko konekte. Li reponn tout non ak `10.10.0.1` (TTL 1 s), epi l pa voye okenn demann nan upstream, eksepte domèn ki nan `walled_garden`. Kidonk yon tinèl DNS (iodine, elatriye) pa ka rive jwenn sèvè l.
   - **Limit vitès DNS**: chak IP ki poko konekte gen dwa 10 demann/s, apre yon rafal 50. Rès yo jete.
+- **Walled garden**: rezolvè captive la mete IP domèn `walled_garden` yo nan set nftables `walled_garden` la (`nftset=`). Kliyan ki poko konekte yo ka rive sou IP sa yo sou TCP 80 ak 443, san redireksyon sou portal la.
 - **Captive portal**: tout trafik HTTP (pò 80) yon aparèy ki poko konekte rive sou portal la, swa paske DNS la bay adrès gateway la, swa atravè yon redireksyon nftables.
   Tès koneksyon Android (`generate_204`), iOS (`hotspot-detect.html`) ak Windows (`connecttest.txt`) resevwa yon redireksyon 302, kidonk telefòn nan louvri portal la poukont li.
   HTTPS (443) refize touswit (TCP reset) pou telefòn nan pa rete ap tann.
+- **Limit login**: chak IP gen dwa 5 kòd ki pa bon pa minit sou `/login`. Apre sa, portal la refize tout tantativ, menm yon bon kòd, jiskaske minit lan pase. Li montre yon mesaj an Kreyòl.
+- **Rezo prive bò WAN an**: kliyan yo pa ka rive sou `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` ak `100.64.0.0/10` atravè WAN an (routè ISP a, lòt kliyan nan yon CGNAT), menm apre login.
+- **WAN an pa gen okenn sèvis**: sou WAN an, gateway la aksepte sèlman repons pou pwòp koneksyon pa l (`ct state established,related`). SSH (tcp 22) louvri sèlman si `"wan_ssh": true`.
 - **Tikè**: kòd 8 karaktè. Tan an kòmanse depi premye koneksyon an. Gen limit done (MB) ak limit vitès desann/monte si w vle.
 - **Yon aparèy pa tikè**: si yon moun antre menm kòd la sou yon lòt aparèy (oswa telefòn nan chanje MAC aleyatwa li), tikè a deplase sou nouvo aparèy la, epi ansyen an dekonekte.
 - **Limit vitès**: HTB (`tc`). Download la limite sou kat LAN, upload la sou kat WAN. nftables mete klas tc a nan `skb->priority`, kidonk pa gen filtè tc pou jere.
@@ -29,12 +33,14 @@ make e2e    # tès konplè nan yon konteynè Debian 13 (bezwen Docker/Colima ak 
 
 `make e2e` teste tout bagay ansanm:
 - DHCP;
-- rezolvè captive: tout non bay `10.10.0.1`, walled garden la mache, yon demann TXT pa janm soti sou WAN an, yon rafal demann jete;
-- redireksyon tès captive yo;
+- rezolvè captive: tout non bay `10.10.0.1`, yon demann TXT pa janm soti sou WAN an, yon rafal demann jete;
+- walled garden: `https://www.wikipedia.org` louvri anvan login, `https://example.com` refize;
+- redireksyon tès captive yo, ak limit login (6yèm kòd fo a bloke);
 - login, DNS ak entènèt apre login;
+- rezo prive bò WAN an bloke apre login, e WAN an pa ka rive sou `10.10.0.1:80` ak `:53`;
 - blokaj TTL, limit vitès, kontaj done ak ekspirasyon tikè.
 
-Li pran apeprè 2 minit e mezi.
+Konteynè a gen 3 network namespace: `upstream` (routè ISP a, `192.168.100.1`, ak entènèt), gateway la, ak `client`. Tès la pran apeprè 3 minit.
 
 ## Enstalasyon sou VM Debian 13 (UTM)
 
@@ -52,6 +58,7 @@ Pou konekte VM Gateway la ak VM Kliyan an sou yon rezo LAN prive, gade [docs/utm
    ```
    Chanje `wan_interface` ak `lan_interface` nan `/etc/netaccess/gateway.json` (gade non kat yo ak `ip link`).
    Pa bay kat LAN nan okenn adrès nan `/etc/network/interfaces`: se gateway la ki mete `lan_address` sou li.
+   Si w administre gateway la pa SSH atravè WAN an (pa egzanp depi Mac la nan UTM), mete `"wan_ssh": true`. Sinon SSH ap bloke depi gateway la demare.
 3. Sèvis systemd:
    ```sh
    sudo cp deploy/netaccess-gateway.service /etc/systemd/system/
@@ -70,7 +77,9 @@ sudo netaccess-gateway tickets list
 
 ## Limit nou konnen
 
-- **Walled garden la se DNS sèlman**: yon domèn nan `walled_garden` bay vrè IP li, men firewall la poko kite kliyan ki poko konekte yo konekte sou IP sa a. Pou sa, dnsmasq ka mete IP sa yo nan yon set nftables (`nftset=`), epi firewall la ka kite trafik sa a pase.
+- **Walled garden la travay pa IP**: si yon domèn nan `walled_garden` pataje IP li ak lòt sit (CDN), sit sa yo ap louvri tou anvan login. Lè gateway la rekòmanse, set la vid jiskaske yon kliyan rezoud domèn nan ankò.
+- **IPv6 sou WAN an**: règ "repons sèlman" an bloke tou mesaj IPv6 Neighbor Discovery yo, kidonk gateway la pa gen IPv6 sou WAN an. Li itilize IPv4 pou tout bagay.
+- **DHCP sou WAN an** poko teste: nan e2e a, WAN an gen yon adrès fiks. Kliyan DHCP yo resevwa premye repons yo atravè yon socket raw (anvan nftables), e renouvèlman yo se repons pou pwòp demann gateway la, kidonk yo ta dwe pase. Fòk nou verifye sa nan UTM, kote WAN an pran adrès li pa DHCP.
 - **Kach DNS apre login**: anvan login, tout non bay `10.10.0.1` ak yon TTL 1 s. Yon aparèy ki pa respekte TTL la ka toujou tonbe sou portal la pandan kèk segonn apre login.
 - **Menm koneksyon UDP**: nftables kenbe chwa rezolvè a pou chak koneksyon (conntrack, ~30 s). Si yon kliyan reitilize menm pò sous la jis apre login, li ka rete sou rezolvè captive la pou kèk segonn. Pifò sistèm chanje pò sous pou chak demann.
 - **MAC kopye**: yon aparèy ki kopye ni IP ni MAC yon kliyan ki konekte ka pase. Pa gen solisyon konplè sou rezo L2.
