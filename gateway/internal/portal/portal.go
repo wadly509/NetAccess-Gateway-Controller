@@ -80,28 +80,27 @@ const (
 )
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
-	if s.blocked(ip) {
-		s.render(w, ip, "Twòp kòd ki pa bon. Tann 1 minit epi eseye ankò.")
-		return
-	}
 	mac, err := s.lookupMAC(ip)
 	if err != nil {
 		log.Printf("portal: %v", err)
 		s.render(w, ip, msgFailed)
 		return
 	}
+	attempt, ok := s.countAttempt(ip)
+	if !ok {
+		s.render(w, ip, "Twòp kòd ki pa bon. Tann 1 minit epi eseye ankò.")
+		return
+	}
 	err = s.sessions.Login(r.PostFormValue("code"), ip, mac)
 	switch {
 	case err == nil:
+		s.forgetAttempt(ip, attempt)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	case errors.Is(err, session.ErrInvalidTicket):
-		s.recordFailure(ip)
 		s.render(w, ip, "Kòd sa a pa bon.")
 	case errors.Is(err, session.ErrTicketExpired):
-		s.recordFailure(ip)
 		s.render(w, ip, "Tikè sa a ekspire.")
 	case errors.Is(err, session.ErrQuotaExceeded):
-		s.recordFailure(ip)
 		s.render(w, ip, "Tikè sa a fin itilize tout done li.")
 	default:
 		log.Printf("portal: login from %s: %v", ip, err)
@@ -109,9 +108,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
 	}
 }
 
-// blocked reports whether ip has used up its failed logins, and forgets the
-// failures older than failureWindow.
-func (s *Server) blocked(ip netip.Addr) bool {
+// countAttempt counts a login attempt from ip as a failure until it succeeds,
+// and reports false, without counting it, if ip already has maxFailures within
+// failureWindow. Checking and counting under one lock keeps parallel requests
+// from getting past the limit.
+func (s *Server) countAttempt(ip netip.Addr) (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -121,18 +122,30 @@ func (s *Server) blocked(ip netip.Addr) bool {
 			recent = append(recent, t)
 		}
 	}
-	if len(recent) == 0 {
-		delete(s.failures, ip)
-	} else {
+	if len(recent) >= maxFailures {
 		s.failures[ip] = recent
+		return time.Time{}, false
 	}
-	return len(recent) >= maxFailures
+	s.failures[ip] = append(recent, now)
+	return now, true
 }
 
-func (s *Server) recordFailure(ip netip.Addr) {
+// forgetAttempt removes an attempt counted by countAttempt.
+func (s *Server) forgetAttempt(ip netip.Addr, attempt time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failures[ip] = append(s.failures[ip], s.now())
+	failures := s.failures[ip]
+	for i, t := range failures {
+		if t.Equal(attempt) {
+			failures = append(failures[:i], failures[i+1:]...)
+			break
+		}
+	}
+	if len(failures) == 0 {
+		delete(s.failures, ip)
+	} else {
+		s.failures[ip] = failures
+	}
 }
 
 type pageData struct {

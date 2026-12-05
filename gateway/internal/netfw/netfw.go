@@ -77,9 +77,12 @@ table inet netaccess {
 		timeout 1m
 	}
 	# Addresses of walled garden domains, added by the captive resolver
-	# (dnsmasq nftset) when it resolves them.
+	# (dnsmasq nftset) when it resolves them. They expire, so an address a
+	# domain no longer uses does not stay open.
 	set walled_garden {
 		type ipv4_addr
+		flags timeout
+		timeout 1h
 	}
 
 	chain prerouting {

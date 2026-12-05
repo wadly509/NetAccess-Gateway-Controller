@@ -62,3 +62,12 @@ func TestRulesetWANSSH(t *testing.T) {
 		t.Fatal("SSH rule missing with wan_ssh on")
 	}
 }
+
+func TestRulesetWalledGardenTimeout(t *testing.T) {
+	f := &Firewall{wan: "wan0", lan: "lan0"}
+	_, set, _ := strings.Cut(f.renderRuleset(), "set walled_garden {")
+	set, _, _ = strings.Cut(set, "}")
+	if !strings.Contains(set, "flags timeout") || !strings.Contains(set, "timeout 1h") {
+		t.Fatalf("walled_garden set has no 1h timeout:%s}", set)
+	}
+}

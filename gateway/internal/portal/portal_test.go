@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,5 +100,37 @@ func TestLoginRateLimit(t *testing.T) {
 	now = now.Add(time.Minute)
 	if w := login("ABCD2345"); w.Code != http.StatusSeeOther {
 		t.Fatalf("right code a minute later: status %d, want 303", w.Code)
+	}
+	if n := len(s.failures[netip.MustParseAddr("10.10.0.100")]); n != 0 {
+		t.Fatalf("%d attempts counted after a successful login, want 0", n)
+	}
+}
+
+// slowSessions counts the logins that reach it, and answers slowly so that
+// parallel requests overlap.
+type slowSessions struct {
+	fakeSessions
+	calls atomic.Int32
+}
+
+func (s *slowSessions) Login(code string, ip netip.Addr, mac net.HardwareAddr) error {
+	s.calls.Add(1)
+	time.Sleep(10 * time.Millisecond)
+	return s.fakeSessions.Login(code, ip, mac)
+}
+
+func TestLoginRateLimitParallel(t *testing.T) {
+	sessions := &slowSessions{fakeSessions: fakeSessions{code: "ABCD2345", loggedIn: map[netip.Addr]bool{}}}
+	lookupMAC := func(netip.Addr) (net.HardwareAddr, error) { return net.ParseMAC("02:00:00:00:00:0a") }
+	s := New(netip.MustParseAddr("10.10.0.1"), sessions, lookupMAC)
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"WRONG234"}}.Encode())
+		})
+	}
+	wg.Wait()
+	if n := sessions.calls.Load(); n > maxFailures {
+		t.Fatalf("%d of 50 parallel wrong codes were checked, want at most %d", n, maxFailures)
 	}
 }

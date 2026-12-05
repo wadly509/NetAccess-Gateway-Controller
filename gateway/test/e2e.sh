@@ -104,13 +104,14 @@ pass "(c) the TXT query for $label.example.com was answered locally and never le
 
 # (1) Before login the walled garden opens over HTTP and HTTPS; nothing else does.
 client curl -s -m 10 -o /dev/null https://www.wikipedia.org || fail "(1) https://www.wikipedia.org before login"
+nft list set inet netaccess walled_garden | grep -q "$garden expires" || fail "(1) $garden is not in the walled_garden set with an expiry: $(nft list set inet netaccess walled_garden)"
 got=$(probe http://www.wikipedia.org/)
 [[ $got != "302 http://10.10.0.1/" && $got != 000* ]] || fail "(1) http://www.wikipedia.org before login: '$got'"
 example_ip=$(dig +short @1.1.1.1 example.com A | grep -E '^[0-9.]+$' | head -1 || true)
 [[ -n $example_ip ]] || fail "(1) could not look up example.com's real address"
 client curl -s -m 5 -o /dev/null https://example.com && fail "(1) https://example.com works before login"
 client curl -s -m 5 -o /dev/null --resolve "example.com:443:$example_ip" https://example.com && fail "(1) example.com's real address $example_ip is reachable before login"
-pass "(1) www.wikipedia.org opens before login (HTTPS, and HTTP gets '$got'); example.com stays refused, by name and at $example_ip"
+pass "(1) www.wikipedia.org opens before login (HTTPS, and HTTP gets '$got'), and $garden expires from the walled garden set; example.com stays refused, by name and at $example_ip"
 
 # Before login
 for url in http://connectivitycheck.gstatic.com/generate_204 \
