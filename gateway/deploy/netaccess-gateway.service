@@ -1,0 +1,12 @@
+[Unit]
+Description=NetAccess Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/netaccess-gateway run -config /etc/netaccess/gateway.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

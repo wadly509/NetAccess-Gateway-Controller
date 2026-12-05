@@ -1,0 +1,321 @@
+// Package netfw controls client access and bandwidth with nftables and tc.
+package netfw
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strings"
+	"text/template"
+
+	"netaccess/gateway/internal/config"
+)
+
+// Usage is the traffic counted for one client, in bytes.
+type Usage struct {
+	Up, Down uint64
+}
+
+// Firewall applies the gateway ruleset and per-client access and rate limits.
+type Firewall struct {
+	wan, lan       string
+	lanAddress     netip.Prefix
+	blockTethering bool
+}
+
+func New(cfg *config.Config) *Firewall {
+	return &Firewall{
+		wan:            cfg.WANInterface,
+		lan:            cfg.LANInterface,
+		lanAddress:     cfg.LANPrefix,
+		blockTethering: cfg.BlockTethering,
+	}
+}
+
+// The first two lines make loading the ruleset atomic and repeatable: they
+// create the table if missing, then delete it, before defining it again.
+var ruleset = template.Must(template.New("ruleset").Parse(`table inet netaccess
+delete table inet netaccess
+table inet netaccess {
+	# Clients are matched on IP and MAC together, so another device cannot take over an allowed IP.
+	set authorized {
+		type ipv4_addr . ether_addr
+	}
+	set authorized_ip {
+		type ipv4_addr
+	}
+	# Per-client byte counters, read by Usage.
+	set usage_up {
+		type ipv4_addr
+		size 65535
+		flags dynamic
+		counter
+	}
+	set usage_down {
+		type ipv4_addr
+		size 65535
+		flags dynamic
+		counter
+	}
+	# Client IP -> tc class. HTB picks the class from skb->priority, so no tc filters are needed.
+	map client_class {
+		type ipv4_addr : classid
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		# All DNS goes to our dnsmasq, even when the client set its own server.
+		iifname "{{.LAN}}" meta l4proto { tcp, udp } th dport 53 redirect to :53
+		iifname "{{.LAN}}" ip saddr . ether saddr @authorized return
+		# Web traffic from clients not logged in goes to the portal. This also
+		# answers the OS connectivity checks, which makes phones open the portal.
+		iifname "{{.LAN}}" tcp dport 80 redirect to :80
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname != "{{.LAN}}" accept
+		ct state established,related accept
+		udp dport { 53, 67 } accept
+		tcp dport { 53, 80 } accept
+		icmp type echo-request accept
+		drop
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		iifname "{{.LAN}}" oifname "{{.WAN}}" ip saddr . ether saddr @authorized jump from_client
+		iifname "{{.WAN}}" oifname "{{.LAN}}" ip daddr @authorized_ip ct state established,related jump to_client
+		# Refuse quickly instead of dropping, so devices detect the portal without waiting for timeouts.
+		iifname "{{.LAN}}" tcp dport 443 reject with tcp reset
+		iifname "{{.LAN}}" reject with icmpx admin-prohibited
+	}
+
+	chain from_client {
+{{- if .BlockTethering}}
+		# A device sends with TTL 64 or 128, which is 63 or 127 here after forwarding.
+		# Anything lower went through another router first, such as a phone hotspot.
+		ip ttl != { 63, 127 } drop
+{{- end}}
+		update @usage_up { ip saddr }
+		meta priority set ip saddr map @client_class
+		accept
+	}
+
+	chain to_client {
+		update @usage_down { ip daddr }
+		meta priority set ip daddr map @client_class
+		accept
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "{{.WAN}}" masquerade
+	}
+}
+`))
+
+func (f *Firewall) renderRuleset() string {
+	var b strings.Builder
+	ruleset.Execute(&b, struct {
+		LAN, WAN       string
+		BlockTethering bool
+	}{f.lan, f.wan, f.blockTethering})
+	return b.String()
+}
+
+// Setup enables forwarding, configures the LAN address and loads a fresh
+// ruleset with no clients allowed. Downloads are shaped on the LAN interface
+// and uploads on the WAN interface.
+func (f *Firewall) Setup() error {
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0); err != nil {
+		return fmt.Errorf("enable IP forwarding: %w", err)
+	}
+	if err := run("ip", "link", "set", f.lan, "up"); err != nil {
+		return err
+	}
+	if err := run("ip", "addr", "replace", f.lanAddress.String(), "dev", f.lan); err != nil {
+		return err
+	}
+	if err := runInput(f.renderRuleset(), "nft", "-f", "-"); err != nil {
+		return err
+	}
+	for _, dev := range []string{f.lan, f.wan} {
+		_ = run("tc", "qdisc", "del", "dev", dev, "root") // fails when only the default qdisc exists
+		if err := run("tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "htb"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Allow gives a client internet access at the given rates (0 means unlimited)
+// and starts its byte counters from zero.
+func (f *Firewall) Allow(ip netip.Addr, mac net.HardwareAddr, downKbps, upKbps int) error {
+	class := classID(ip)
+	var b strings.Builder
+	fmt.Fprintf(&b, "add element inet netaccess authorized { %s . %s }\n", ip, mac)
+	fmt.Fprintf(&b, "add element inet netaccess authorized_ip { %s }\n", ip)
+	for _, set := range []string{"usage_up", "usage_down", "client_class"} {
+		fmt.Fprintf(&b, "destroy element inet netaccess %s { %s }\n", set, ip)
+	}
+	fmt.Fprintf(&b, "add element inet netaccess usage_up { %s }\n", ip)
+	fmt.Fprintf(&b, "add element inet netaccess usage_down { %s }\n", ip)
+	if downKbps > 0 || upKbps > 0 {
+		fmt.Fprintf(&b, "add element inet netaccess client_class { %s : %s }\n", ip, class)
+	}
+	if err := runInput(b.String(), "nft", "-f", "-"); err != nil {
+		return err
+	}
+	if err := shape(f.lan, class, downKbps); err != nil {
+		return err
+	}
+	return shape(f.wan, class, upKbps)
+}
+
+// shape gives the client's traffic leaving dev its own HTB class.
+func shape(dev, class string, kbps int) error {
+	if kbps <= 0 {
+		return nil
+	}
+	rate := fmt.Sprintf("%dkbit", kbps)
+	if err := run("tc", "class", "replace", "dev", dev, "parent", "1:", "classid", class, "htb", "rate", rate, "ceil", rate); err != nil {
+		return err
+	}
+	return run("tc", "qdisc", "replace", "dev", dev, "parent", class, "fq_codel")
+}
+
+// Revoke removes a client's access, counters and rate limits.
+func (f *Firewall) Revoke(ip netip.Addr, mac net.HardwareAddr) error {
+	script := fmt.Sprintf(`destroy element inet netaccess authorized { %[1]s . %[2]s }
+destroy element inet netaccess authorized_ip { %[1]s }
+destroy element inet netaccess usage_up { %[1]s }
+destroy element inet netaccess usage_down { %[1]s }
+destroy element inet netaccess client_class { %[1]s }
+`, ip, mac)
+	if err := runInput(script, "nft", "-f", "-"); err != nil {
+		return err
+	}
+	for _, dev := range []string{f.lan, f.wan} {
+		_ = run("tc", "class", "del", "dev", dev, "classid", classID(ip)) // only exists if the ticket had a limit
+	}
+	return nil
+}
+
+// Usage returns the bytes counted for each allowed client since it was allowed.
+func (f *Firewall) Usage() (map[netip.Addr]Usage, error) {
+	up, err := readCounters("usage_up")
+	if err != nil {
+		return nil, err
+	}
+	down, err := readCounters("usage_down")
+	if err != nil {
+		return nil, err
+	}
+	usage := map[netip.Addr]Usage{}
+	for ip, n := range up {
+		u := usage[ip]
+		u.Up = n
+		usage[ip] = u
+	}
+	for ip, n := range down {
+		u := usage[ip]
+		u.Down = n
+		usage[ip] = u
+	}
+	return usage, nil
+}
+
+func readCounters(set string) (map[netip.Addr]uint64, error) {
+	out, err := exec.Command("nft", "-j", "list", "set", "inet", "netaccess", set).Output()
+	if err != nil {
+		return nil, fmt.Errorf("nft list set %s: %w", set, err)
+	}
+	return parseCounters(out)
+}
+
+// parseCounters reads the per-element counters from `nft -j list set` output.
+func parseCounters(data []byte) (map[netip.Addr]uint64, error) {
+	var doc struct {
+		Nftables []struct {
+			Set *struct {
+				Elem []json.RawMessage `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	counts := map[netip.Addr]uint64{}
+	for _, item := range doc.Nftables {
+		if item.Set == nil {
+			continue
+		}
+		for _, raw := range item.Set.Elem {
+			var e struct {
+				Elem struct {
+					Val     string `json:"val"`
+					Counter struct {
+						Bytes uint64 `json:"bytes"`
+					} `json:"counter"`
+				} `json:"elem"`
+			}
+			// Elements without a counter are listed as plain strings; skip them.
+			if json.Unmarshal(raw, &e) != nil {
+				continue
+			}
+			if ip, err := netip.ParseAddr(e.Elem.Val); err == nil {
+				counts[ip] = e.Elem.Counter.Bytes
+			}
+		}
+	}
+	return counts, nil
+}
+
+// classID numbers a client's tc class from the low 16 bits of its IP. Config
+// requires a LAN of /16 or longer, so the numbers are unique.
+func classID(ip netip.Addr) string {
+	b := ip.As4()
+	return fmt.Sprintf("1:%x", uint16(b[2])<<8|uint16(b[3]))
+}
+
+// LookupMAC finds a LAN client's MAC address in the kernel ARP table.
+func LookupMAC(ip netip.Addr) (net.HardwareAddr, error) {
+	f, err := os.Open("/proc/net/arp")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return parseARP(f, ip)
+}
+
+func parseARP(r io.Reader, ip netip.Addr) (net.HardwareAddr, error) {
+	sc := bufio.NewScanner(r)
+	sc.Scan() // header: IP address, HW type, Flags, HW address, Mask, Device
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) >= 4 && f[0] == ip.String() && f[2] != "0x0" { // flags 0x0: incomplete entry
+			return net.ParseMAC(f[3])
+		}
+	}
+	return nil, fmt.Errorf("no ARP entry for %s", ip)
+}
+
+func run(name string, args ...string) error {
+	return runInput("", name, args...)
+}
+
+func runInput(input, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdin = strings.NewReader(input)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, bytes.TrimSpace(out))
+	}
+	return nil
+}

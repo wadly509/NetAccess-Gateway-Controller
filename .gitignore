@@ -1,0 +1,39 @@
+# Binaries
+bin/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+
+# Test and coverage output
+*.out
+*.coverprofile
+coverage.html
+*.log
+
+# Local data from running the gateway (SQLite, dnsmasq leases)
+*.db
+*.db-wal
+*.db-shm
+*.leases
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# VM images
+*.iso
+*.img
+*.qcow2
+*.vdi
+*.vmdk
+*.vhd
+*.vhdx
+*.ova
+*.utm/
+
+# macOS
+.DS_Store
