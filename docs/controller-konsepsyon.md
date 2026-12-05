@@ -1,6 +1,6 @@
 # NetAccess Controller: dokiman konsepsyon
 
-> **Estati:** vèsyon 2, ak desizyon revizyon an (2026-12-05). Pa gen kòd ankò.
+> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 fèt (seksyon 7).
 > **Baz:** Gateway MVP a (`gateway/`, commit `59c0e7f`).
 
 **Sa ki chanje nan vèsyon 2:**
@@ -599,12 +599,25 @@ Mòd kontini an se sa gateway la fè jodi a.
 - Paj la montre "Tan ki rete: 37 minit. Antre kòd ou ankò pou w kontinye." ak fòm login nan.
 - Kliyan an rekonekte ak menm kòd la, sou menm gateway la oswa sou yon lòt gateway nan sit la.
 
+**Amelyorasyon pou Etap 4 (a): bouton Kontinye.**
+- Lè kliyan an klike **Kanpe**, portal la sere kòd la nan yon cookie (`HttpOnly`, `SameSite=Lax`, jiska `valid_until` tikè a).
+- Paj la montre yon bouton **Kontinye** ki rekonekte ak kòd sa a, san kliyan an pa bezwen tape l ankò. Fòm kòd la rete anba l.
+- **Limit 1:** portal la an HTTP, kidonk cookie a pase an klè sou WiFi a. Sa pa chanje anyen parapò ak jodi a, paske kòd la deja pase an klè nan fòm login nan.
+- **Limit 2:** sou kèk telefòn, mini-navigatè portal la efase cookie yo lè l fèmen. Lè sa a, fòm kòd la sèvi kòm rezèv.
+
 #### Kanpe otomatik
 
 - Si yon sesyon pa gen okenn trafik (0 okte nan toude direksyon, dapre kontè nftables yo) pandan `idle_pause_minutes`, gateway la fini l ak `end_reason = "idle"`.
 - Minit san trafik sa yo **konte**: kliyan an pèdi maksimòm `idle_pause_minutes`. Règ sa a senp e fasil pou eksplike, e plan an ka mete yon valè pi piti.
 - Yon telefòn ki toujou sou WiFi a voye ti trafik an awyè, kidonk li ka pa janm kanpe otomatikman. Sa nòmal, paske li konekte. Kanpe otomatik la la sitou pou yon kliyan ki kite zòn nan san l pa klike **Kanpe**.
 - `idle_pause_minutes = 0` dezaktive kanpe otomatik.
+
+**Amelyorasyon pou Etap 4 (b): limit trafik.**
+- Kanpe otomatik la pa tann 0 okte ankò. Yon minit konte kòm "san trafik" lè sesyon an fè mwens pase `plans.idle_threshold_kb_per_min` KB nan minit sa a (toude direksyon ansanm). Valè pa defo a se 20.
+- Sesyon an kanpe apre `idle_pause_minutes` minit konsa youn dèyè lòt. Konsa, yon telefòn nan pòch, ki voye sèlman ti trafik an awyè, kanpe tou.
+- **Chanjman pou Etap 4:**
+  - yon nouvo migrasyon ajoute `plans.idle_threshold_kb_per_min` (`integer NOT NULL DEFAULT 20`) epi l kopye l sou `tickets`;
+  - chan `idle_threshold_kb_per_min` la ajoute nan plan `config.push` yo ak nan tikè `tickets.sync` yo.
 
 #### Plizyè gateway
 
@@ -803,6 +816,14 @@ CREATE TABLE audit_log (
 	created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX audit_log_created ON audit_log (created_at);
+
+-- Dashboard logins. The cookie holds a random token; only its hash is stored.
+CREATE TABLE user_sessions (
+	token_hash bytea PRIMARY KEY, -- SHA-256 of the cookie value
+	user_id    uuid NOT NULL REFERENCES users,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	expires_at timestamptz NOT NULL
+);
 ```
 
 Nòt:
@@ -839,7 +860,7 @@ Nòt:
 | HTTP | `net/http` stdlib (ServeMux ak metòd ak paramèt, depi Go 1.22) | Pa bezwen framework | Gin, Echo, Chi |
 | WebSocket | `github.com/coder/websocket` | Ti bibliyotèk ki mache ak `context`, e yo kenbe l ajou (se ansyen `nhooyr.io/websocket` la) | gorilla/websocket: API pi ansyen, san `context` |
 | Baz done | Postgres 17 (vèsyon Debian 13 la), driver `jackc/pgx/v5` | Done relasyonèl, tranzaksyon pou fizyon tikè yo, lock ranje pou `rev`, anpil gateway k ap ekri an menm tan. Menm baz done a nan tout mòd enstalasyon yo. | SQLite: yon sèl ekriven alafwa, e nou t ap gen de kòd baz done pou kenbe |
-| Migrasyon | Fichye SQL nimewote, nan binè a (`embed`), ak yon ti runner | Pa gen depandans | goose, golang-migrate |
+| Migrasyon | Fichye SQL nimewote, nan binè a (`embed`), ak yon ti runner. Li aplike yo nan yon sèl tranzaksyon, anba yon advisory lock, epi l note yo nan `schema_migrations`. | Pa gen depandans. Lock la anpeche sèvè a ak `admin create` migre an menm tan. | goose, golang-migrate |
 | Requêt | SQL ekri alamen ak pgx | Senp e klè | ORM; sqlc ka vini pita |
 | Dashboard (desizyon K6) | Go `html/template` + htmx, nan binè a (`embed`) | Yon sèl binè, pa gen Node. Paj yo lejè sou 3G/4G. Tèks Kreyòl yo dirèkteman nan template yo. API JSON la rete pwòp pou yon app mobil pita. | Next.js/React |
 | Modpas | argon2id (`golang.org/x/crypto/argon2`) | Estanda jodi a | bcrypt |
@@ -880,20 +901,33 @@ rezo Docker "netaccess-e2e"
 - **Kòmand lan.** `make e2e-controller` nan `controller/` kouri tès yo. Li itilize yon script `docker run`, kidonk li pa bezwen Docker Compose.
 - **Kondisyon pou fini yon etap.** `make test`, ansyen `make e2e` gateway la ak `make e2e-controller` dwe pase. Chak etap gen pwòp commit li.
 
-### Etap 0: Fondasyon
+### Etap 0: Fondasyon (fèt)
 
-- **Kontwolè:** modil Go, migrasyon, `/healthz`, CLI `admin create` (òganizasyon + `owner`), login API, `audit_log`.
-- **Pake `protocol`:** tout mesaj seksyon 3, ak tès JSON (ale-retou, chan ki pa konnen ignore).
+- **Kontwolè:**
+  - modil Go ak migrasyon;
+  - `/healthz`;
+  - CLI `admin create` (òganizasyon + `owner`; li refize yon dezyèm òganizasyon);
+  - login API (`POST /v1/login`, `GET /v1/me`, limit 5 echèk pa minit pa IP) ak `audit_log`;
+  - TLS `self` (1.5) ak CLI `pin`.
+- **Pake `protocol`:**
+  - tout mesaj seksyon 3 ak règ "tikè fini" an (4.8);
+  - tès JSON: egzanp seksyon 3.3 yo li dirèkteman nan dokiman sa a, ale-retou, chan ki pa konnen ignore, `type` ki pa konnen.
 
 **Tès e2e:**
 1. Kontwolè a demare sou yon Postgres vid, migrasyon yo pase, e `/healthz` reponn 200.
 2. Apre kontwolè a rekòmanse, migrasyon yo pa refè anyen.
-3. Login admin ak bon modpas: 200, ak yon liy `user.login` nan `audit_log`. Ak move modpas: 401.
+3. Login admin ak bon modpas:
+   - 200;
+   - cookie `HttpOnly`, `Secure`, `SameSite=Lax`, e `/v1/me` mache;
+   - yon liy `user.login` nan `audit_log`.
+
+   Ak move modpas: 401.
+4. Anprent `pin` lan se anprent sètifika kontwolè a sèvi a, e `tls.key` gen mòd 600. Anprent lan pa chanje apre yon rekòmansman.
 
 ### Etap 1: Adopsyon, TLS, koneksyon, heartbeat, anile
 
 - **Gateway:** CLI `adopt` (ak `-pin` ak TOFU), idantite nan SQLite, kliyan WebSocket, verifikasyon anprent, backoff, heartbeat.
-- **Kontwolè:** mòd TLS `self` ak `acme`, `POST /v1/adopt`, hub WebSocket, `last_seen_at`, eta online/offline, anile.
+- **Kontwolè:** mòd TLS `acme` (`self` la fèt nan Etap 0), `POST /v1/adopt`, hub WebSocket, `last_seen_at`, eta online/offline, anile.
 - Nan etap sa a, gateway la toujou kreye tikè lokal (pou tès login yo). Efase ak bloke tikè lokal yo vini nan etap 2.
 
 **Tès e2e, mòd lokal (anprent):**
@@ -959,7 +993,7 @@ rezo Docker "netaccess-e2e"
 
 ### Etap 4: Mòd itilizasyon (Kanpe, kanpe otomatik)
 
-- **Gateway:** konte tan monotonik, `POST /pause`, kanpe otomatik, paj portal pou mòd itilizasyon.
+- **Gateway:** konte tan monotonik, `POST /pause`, bouton **Kontinye** ak cookie (4.6, amelyorasyon a), kanpe otomatik ak limit trafik (4.6, amelyorasyon b), paj portal pou mòd itilizasyon.
 - **Kontwolè:** `seconds_used` sou tikè yo.
 
 **Tès e2e** (plan an mòd itilizasyon, 10 minit):
@@ -987,6 +1021,13 @@ rezo Docker "netaccess-e2e"
 7. **Mòd kontini pa chanje:**
    - ansyen tès ekspirasyon an toujou pase;
    - paj la pa gen bouton **Kanpe**.
+8. **Kontinye:**
+   - apre **Kanpe**, paj la gen bouton **Kontinye**;
+   - `POST` bouton an ak cookie a rekonekte kliyan an san kòd;
+   - san cookie a, fòm kòd la toujou mache.
+9. **Limit trafik** (`idle_pause_minutes = 1`, `idle_threshold_kb_per_min = 20`):
+   - ak ~5 KB pa minit, sesyon an kanpe (`idle`) ant 60 ak 75 s;
+   - ak ~100 KB pa minit, li toujou aktif apre 90 s.
 
 ### Etap 5: Config (`config.push`)
 

@@ -1,0 +1,7 @@
+{
+  "listen": ":443",
+  "tls": "self",
+  "hosts": ["localhost", "127.0.0.1"],
+  "database_url": "postgres://postgres:test@postgres:5432/netaccess?sslmode=disable",
+  "data_dir": "/var/lib/netaccess-controller"
+}

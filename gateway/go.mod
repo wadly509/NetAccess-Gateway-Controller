@@ -2,6 +2,8 @@ module netaccess/gateway
 
 go 1.27.4
 
+replace netaccess/protocol => ../protocol
+
 require modernc.org/sqlite v1.64.0
 
 require (
