@@ -16,6 +16,7 @@ Kontwolè santral NetAccess la: dashboard, API ak baz done Postgres. Konsepsyon 
 make test            # tès inite
 make build           # bin/netaccess-controller-linux (ARCH=arm64 pa defo sou Apple Silicon)
 make e2e-controller  # Postgres + kontwolè + yon gateway nan Docker (bezwen Docker/Colima ak jq)
+make e2e-dashboard   # Postgres + kontwolè nan Docker, dashboard la teste ak curl (san gateway)
 ```
 
 Pake mesaj yo (`../protocol`) pataje ak gateway la. `go.work` nan rasin repo a mete twa modil yo ansanm.
@@ -51,6 +52,25 @@ netaccess-controller pin                          # anprent sètifika a, pou gat
 
 `admin create` mande modpas la (minimòm 8 karaktè) de fwa. Nan yon script, li li premye liy stdin. MVP a gen yon sèl òganizasyon, kidonk yon dezyèm `admin create` refize.
 
+## Dashboard
+
+Dashboard la nan menm binè a, sou menm adrès ak API a: `https://<host>/`. Login an se menm kont ak API a (`admin create`).
+
+| Paj | Wòl | Sa l fè |
+|---|---|---|
+| `/login` | tout | Konekte. Bouton **Dekonekte** a efase sesyon an. |
+| `/sites` | tout | Lis sit yo, ak konbyen gateway an liy. Owner ak admin ka kreye yon sit. |
+| `/sites/{id}` | tout | Gateway sit la: an liy oswa pa an liy, dènye heartbeat, diferans lè (alèt si l depase 1 minit), vèsyon. Lis la rechaje chak 30 s. Owner ak admin ka ajoute yon gateway: paj la bay kòmand `adopt` la ak `-pin`. Tout moun ka kreye yon pakèt tikè. |
+| `/batches/{id}/print` | tout | Tikè pakèt la, 2 kolòn sou A4: kòd, plan, pri, `valid_until`. |
+| `/plans` | tout (owner, admin pou modifye) | Plan yo; kreye ak modifye yon plan |
+| `/tickets` | tout (owner, admin pou anile) | Chèche yon tikè ak kòd li, wè eta l, anile l |
+
+- Tèks yo an kreyòl. Paj yo pa itilize ni framework JS ni CDN: htmx (2.0.11, lisans 0BSD) ak CSS la nan binè a (`internal/api/web`). Yo voye yo konprese ak gzip, e navigatè a kenbe yo nan cache pou yon ane.
+- Chak fòm gen yon jeton CSRF. Pou fòm login nan, jeton an nan yon cookie `__Host-` (pa gen sesyon ankò); apre login, jeton an soti nan cookie sesyon an. Yon fòm san bon jeton an jwenn 403.
+- Dat yo parèt nan fizo orè sit la (`America/Port-au-Prince` pa defo).
+- Chak fwa yon moun louvri paj enprime yon pakèt, `audit_log` resevwa `ticket_batch.print`. Premye fwa a mete `printed_at`.
+- Travay chak jou retansyon an efase tou sesyon dashboard ki ekspire yo.
+
 ## API
 
 Tout wout yo eksepte `/healthz`, `/v1/login` ak `/v1/adopt` bezwen cookie login lan.
@@ -58,6 +78,7 @@ Tout wout yo eksepte `/healthz`, `/v1/login` ak `/v1/adopt` bezwen cookie login 
 | Wout | Wòl | Sa l fè |
 |---|---|---|
 | `POST /v1/login`, `GET /v1/me` | tout | Login (5 echèk pa minit pa IP) |
+| `POST /v1/logout` | tout | Efase sesyon an ak cookie a (204) |
 | `POST /v1/sites` | owner, admin | Kreye yon sit: `{"name": "..."}` |
 | `POST /v1/sites/{id}/gateways` | owner, admin | Ajoute yon gateway. Repons lan gen `adoption_code` (valid 24 è, yon sèl fwa), `pin` ak `adopt_command`. |
 | `GET /v1/gateways/{id}` | tout | Eta gateway la: `status`, `online`, `last_seen_at`, `clock_skew_ms`, `last_heartbeat`… |

@@ -46,9 +46,10 @@
 </div>
 <label>Kijan tan an konte
   <select name="time_mode">
-    <option value="continuous"{{if eq .TimeMode "continuous"}} selected{{end}}>Kontini: tan an kouri depi premye login</option>
-    <option value="usage"{{if eq .TimeMode "usage"}} selected{{end}}>Itilizasyon: tan an konte sèlman lè kliyan an konekte</option>
+    <option value="continuous"{{if eq .TimeMode "continuous"}} selected{{end}}>Kontini</option>
+    <option value="usage"{{if eq .TimeMode "usage"}} selected{{end}}>Itilizasyon</option>
   </select>
+  <small>Kontini: tan an kouri depi premye login. Itilizasyon: tan an konte sèlman lè kliyan an konekte.</small>
 </label>
 <label>Dire
   <span class="pair">
