@@ -90,18 +90,22 @@ var migrations = []string{
 
 // Ticket is a prepaid access code. Its time starts at the first login.
 type Ticket struct {
-	Code        string
-	TimeMode    string
-	Minutes     int
-	DataMB      int       // 0 means unlimited
-	DownKbps    int       // 0 means unlimited
-	UpKbps      int       // 0 means unlimited
-	ValidUntil  time.Time // zero means no limit
-	CreatedAt   time.Time
-	ActivatedAt time.Time // zero until the first login, here or on another gateway of the site
-	BytesUsed   int64     // on this gateway
-	SecondsUsed int64     // on this gateway
-	Revoked     bool
+	Code     string
+	TimeMode string
+	Minutes  int
+	// Usage mode: the session pauses after IdlePauseMinutes minutes in a row
+	// with less than IdleThresholdKBPerMin KB (0 never pauses; section 4.6).
+	IdlePauseMinutes      int
+	IdleThresholdKBPerMin int
+	DataMB                int       // 0 means unlimited
+	DownKbps              int       // 0 means unlimited
+	UpKbps                int       // 0 means unlimited
+	ValidUntil            time.Time // zero means no limit
+	CreatedAt             time.Time
+	ActivatedAt           time.Time // zero until the first login, here or on another gateway of the site
+	BytesUsed             int64     // on this gateway
+	SecondsUsed           int64     // on this gateway
+	Revoked               bool
 	// Used on the other gateways of the site, from the controller.
 	BytesElsewhere   int64
 	SecondsElsewhere int64
@@ -225,15 +229,15 @@ func (s *Store) CreateTickets(n, minutes, dataMB, downKbps, upKbps int) ([]Ticke
 	return tickets, tx.Commit()
 }
 
-const ticketColumns = `code, time_mode, minutes, data_mb, down_kbps, up_kbps, valid_until, created_at, activated_at,
-	bytes_used, seconds_used, revoked, bytes_elsewhere, seconds_elsewhere`
+const ticketColumns = `code, time_mode, minutes, idle_pause_minutes, idle_threshold_kb_per_min, data_mb, down_kbps, up_kbps,
+	valid_until, created_at, activated_at, bytes_used, seconds_used, revoked, bytes_elsewhere, seconds_elsewhere`
 
 func scanTicket(row interface{ Scan(...any) error }) (Ticket, error) {
 	var t Ticket
 	var created int64
 	var validUntil, activated sql.NullInt64
-	err := row.Scan(&t.Code, &t.TimeMode, &t.Minutes, &t.DataMB, &t.DownKbps, &t.UpKbps, &validUntil, &created, &activated,
-		&t.BytesUsed, &t.SecondsUsed, &t.Revoked, &t.BytesElsewhere, &t.SecondsElsewhere)
+	err := row.Scan(&t.Code, &t.TimeMode, &t.Minutes, &t.IdlePauseMinutes, &t.IdleThresholdKBPerMin, &t.DataMB, &t.DownKbps,
+		&t.UpKbps, &validUntil, &created, &activated, &t.BytesUsed, &t.SecondsUsed, &t.Revoked, &t.BytesElsewhere, &t.SecondsElsewhere)
 	t.CreatedAt = time.Unix(created, 0)
 	if validUntil.Valid {
 		t.ValidUntil = time.Unix(validUntil.Int64, 0)
@@ -421,8 +425,9 @@ func (s *Store) StartSession(sess Session) (int64, error) {
 	return id, tx.Commit()
 }
 
-// EndSession marks a session as ended, after seconds more of connected time.
-// Its report goes into the outbox in the same transaction.
+// EndSession marks a session as ended, after seconds more of connected time,
+// which its ticket counts too. Its report goes into the outbox in the same
+// transaction.
 func (s *Store) EndSession(id int64, at time.Time, reason string, seconds int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -435,6 +440,9 @@ func (s *Store) EndSession(id int64, at time.Time, reason string, seconds int64)
 		RETURNING uid, ticket_code, mac, ip, started_at, seconds, bytes_up, bytes_down`, at.Unix(), reason, seconds, id).
 		Scan(&r.ID, &r.TicketCode, &r.MAC, &r.IP, &started, &r.Seconds, &r.BytesUp, &r.BytesDown)
 	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tickets SET seconds_used = seconds_used + ? WHERE code = ?`, seconds, r.TicketCode); err != nil {
 		return err
 	}
 	ended := time.Unix(at.Unix(), 0)
@@ -521,8 +529,7 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// AddUsage adds traffic and connected time to a session, and the traffic to
-// its ticket.
+// AddUsage adds traffic and connected time to a session and to its ticket.
 func (s *Store) AddUsage(sess Session, up, down, seconds int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -533,7 +540,8 @@ func (s *Store) AddUsage(sess Session, up, down, seconds int64) error {
 		up, down, seconds, sess.ID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE tickets SET bytes_used = bytes_used + ? WHERE code = ?`, up+down, sess.TicketCode); err != nil {
+	if _, err := tx.Exec(`UPDATE tickets SET bytes_used = bytes_used + ?, seconds_used = seconds_used + ? WHERE code = ?`,
+		up+down, seconds, sess.TicketCode); err != nil {
 		return err
 	}
 	return tx.Commit()

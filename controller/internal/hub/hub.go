@@ -27,7 +27,7 @@ import (
 type Store interface {
 	GatewayByToken(ctx context.Context, tokenHash []byte) (store.GatewayAuth, error)
 	GatewayHello(ctx context.Context, id, version string, clockSkewMS int64, now time.Time, ticketsRev int64) (store.Hello, error)
-	GatewayHeartbeat(ctx context.Context, id string, data []byte, now time.Time) error
+	GatewayHeartbeat(ctx context.Context, id string, data []byte, clockSkewMS int64, now time.Time) error
 	TicketsPage(ctx context.Context, siteID, gatewayID string, afterRev int64, limit int) ([]store.SyncTicket, error)
 	GatewayTicketsAck(ctx context.Context, id string, rev int64) error
 	ApplySessionReport(ctx context.Context, gatewayID string, r protocol.SessionReport, now time.Time) (store.Applied, error)
@@ -296,7 +296,7 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 		case protocol.Heartbeat:
 			data, _ := json.Marshal(m)
 			now := h.now()
-			if err := h.store.GatewayHeartbeat(ctx, id, data, now); err != nil {
+			if err := h.store.GatewayHeartbeat(ctx, id, data, m.Time.Sub(now).Milliseconds(), now); err != nil {
 				log.Printf("hub: gateway %s: heartbeat: %v", id, err)
 			}
 			if err := send(ctx, conn, protocol.HeartbeatAck{ServerTime: now}); err != nil {

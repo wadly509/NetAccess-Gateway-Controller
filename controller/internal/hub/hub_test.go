@@ -115,10 +115,10 @@ func (f *fakeStore) addTicket(code string, revoked bool) {
 	})
 }
 
-func (f *fakeStore) GatewayHeartbeat(_ context.Context, id string, data []byte, _ time.Time) error {
+func (f *fakeStore) GatewayHeartbeat(_ context.Context, id string, data []byte, clockSkewMS int64, _ time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.heartbeat = data
+	f.heartbeat, f.skewMS = data, clockSkewMS
 	return nil
 }
 
@@ -229,7 +229,8 @@ func TestSession(t *testing.T) {
 		t.Fatalf("unknown type: got %#v, %v, want an unknown_type error", msg, err)
 	}
 
-	write(t, conn, protocol.Heartbeat{ActiveSessions: 14, MemFreeMB: 612})
+	// NTP set the gateway's clock right: its heartbeats give the new skew.
+	write(t, conn, protocol.Heartbeat{Time: now.Add(-2 * time.Second), ActiveSessions: 14, MemFreeMB: 612})
 	msg, err = receive(t, conn)
 	if ack, ok := msg.(protocol.HeartbeatAck); err != nil || !ok || !ack.ServerTime.Equal(now) {
 		t.Fatalf("heartbeat: got %#v, %v, want heartbeat.ack", msg, err)
@@ -237,6 +238,9 @@ func TestSession(t *testing.T) {
 	var stored protocol.Heartbeat
 	if err := json.Unmarshal(st.heartbeat, &stored); err != nil || stored.ActiveSessions != 14 || stored.MemFreeMB != 612 {
 		t.Fatalf("stored heartbeat %s, %v", st.heartbeat, err)
+	}
+	if st.skewMS != -2000 {
+		t.Fatalf("clock skew %d ms after the heartbeat, want -2000", st.skewMS)
 	}
 }
 

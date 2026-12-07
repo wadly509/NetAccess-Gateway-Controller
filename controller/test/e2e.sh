@@ -151,6 +151,7 @@ pass "after a restart the pin is the same ($pin), and the session still works"
 # ---- Stage 1: adoption, TLS, connection, heartbeat, revocation
 # ---- Stage 2: tickets (and a 401, which does not revoke)
 # ---- Stage 3: session reports, outbox, retention
+# ---- Stage 4: usage mode (Pause, Continue, automatic pause)
 
 gw() { docker exec "$gw" "$@"; }
 client() { docker exec "$gw" ip netns exec client "$@"; }
@@ -216,6 +217,26 @@ last_event_seq() { sql "SELECT last_event_seq FROM gateways WHERE id = '$1'"; }
 # download BYTES fetches BYTES from the internet, from the client.
 download() { client curl -s -o /dev/null -m 60 "https://speed.cloudflare.com/__down?bytes=$1"; }
 session_ended() { [[ $(gwdb "SELECT count(*) FROM sessions WHERE ticket_code = '$1' AND ended_at IS NOT NULL") == 1 ]]; }
+session_active() { [[ $(gwdb "SELECT count(*) FROM sessions WHERE ticket_code = '$1' AND ended_at IS NULL") == 1 ]]; }
+# last_session CODE COLUMNS prints columns of the ticket's last session on the gateway.
+last_session() { gwdb "SELECT $2 FROM sessions WHERE ticket_code = '$1' ORDER BY id DESC LIMIT 1"; }
+seconds_used() { gwdb "SELECT seconds_used FROM tickets WHERE code = '$1'"; }
+controller_seconds_are() { api GET "/v1/tickets/$1"; [[ $(field .seconds_used) == "$2" ]]; }
+client2() { docker exec "$gw" ip netns exec client2 "$@"; }
+# portal DEVICE [curl args...] URL calls the portal from the client (1, at
+# $client_ip) or the second device of stage 4 (2), and prints the answer.
+portal() {
+  local device=$1
+  shift
+  if [[ $device == 1 ]]; then client curl -s --interface "$client_ip" "$@"; else client2 curl -s "$@"; fi
+}
+portal_login() { portal "$1" -o /dev/null -w '%{http_code}' -d "code=$2" http://10.10.0.1/login; }
+# usage_plan NAME MINUTES IDLE_PAUSE_MINUTES creates a plan in usage mode, and sets $plan_id.
+usage_plan() {
+  api POST /v1/plans "{\"name\": \"$1\", \"minutes\": $2, \"time_mode\": \"usage\", \"idle_pause_minutes\": $3, \"idle_threshold_kb_per_min\": 20}"
+  [[ $status == 201 ]] || fail "stage 4: create plan $1: $status $body"
+  plan_id=$(field .id)
+}
 
 # add_gateway NAME [SITE] adds a gateway to the site, and sets $gid, $code and $command.
 add_gateway() {
@@ -542,6 +563,140 @@ sessions_are "${ten[2]}" 1 || fail "stage 3 (5): the session of a ticket still v
 pass "stage 3 (5): after a restart the controller deleted the session of a finished ticket ended 91 days ago, and kept the one ended 89 days ago and the one of a ticket still valid"
 wait_gateway "$g3" .online 70 || fail "the gateway is not online 70 s after the controller restarted"
 
+# Stage 4: usage mode (section 4.6). A second device, with its own MAC, runs
+# the tests that wait side by side with the client's.
+gw ip netns add client2
+client ip link add dev2 link eth0 type macvlan mode bridge
+client ip link set dev2 netns client2
+client2 ip link set lo up
+client2 ip addr add 10.10.0.60/24 dev dev2
+client2 ip link set dev2 up
+client2 ip route add default via 10.10.0.1
+usage_plan "10 min itilizasyon" 10 5
+create_batch "$site" "$plan_id" 2
+u1=${codes[0]} u2=${codes[1]}
+create_batch "$site" "$plan_id" 1 "$(docker exec "$ctrl" date -u -d '+45 seconds' +%Y-%m-%dT%H:%M:%SZ)"
+uv=${codes[0]}
+usage_plan "Kanpe otomatik" 60 1
+create_batch "$site" "$plan_id" 3
+i1=${codes[0]} i2=${codes[1]} i3=${codes[2]}
+usage_plan "San kanpe otomatik" 60 0
+create_batch "$site" "$plan_id" 1
+z0=${codes[0]}
+usage_plan "1 min itilizasyon" 1 5
+create_batch "$site" "$plan_id" 1
+m1=${codes[0]}
+wait_until 10 has_ticket "$m1" || fail "stage 4: the tickets in usage mode did not reach the gateway"
+# The second device uses a ticket valid for 45 s more.
+[[ $(portal_login 2 "$uv") == 303 ]] || fail "stage 4: login with $uv on the second device"
+
+# Stage 4 (1): Pause after 30 s of traffic.
+[[ $(portal_login 1 "$u1") == 303 ]] || fail "stage 4 (1): login with $u1"
+[[ $(portal 1 http://10.10.0.1/) == *'action="/pause"'* ]] || fail "stage 4 (1): the page in usage mode has no Pause button"
+client timeout 30 ping -q -i 0.5 1.1.1.1 >/dev/null || true
+out=$(portal 1 -i -c /tmp/jar1 -X POST http://10.10.0.1/pause | tr -d '\r')
+cookie_line=$(printf '%s\n' "$out" | grep -i '^set-cookie: code=') || fail "stage 4 (8): Pause set no cookie: $out"
+for attr in "code=$u1" HttpOnly SameSite=Lax Expires=; do
+  [[ $cookie_line == *"$attr"* ]] || fail "stage 4 (8): the cookie lacks $attr: $cookie_line"
+done
+[[ $out == *"Tan ki rete: <b>10 minit</b>. Antre kòd ou ankò pou w kontinye."* && $out == *'action="/continue"'* &&
+   $out == *'action="/login"'* ]] || fail "stage 4 (1): the page after Pause lacks the time left, the Continue button or the code form: $out"
+probe=$(client curl -s -o /dev/null -m 10 -w '%{http_code}' http://connectivitycheck.gstatic.com/generate_204 || true)
+[[ $probe == 302 ]] || fail "stage 4 (1): after Pause the captive check gets $probe, want 302"
+[[ $(last_session "$u1" end_reason) == paused ]] || fail "stage 4 (1): the session ended with '$(last_session "$u1" end_reason)', want paused"
+used=$(seconds_used "$u1")
+(( used >= 28 && used <= 32 )) || fail "stage 4 (1): the ticket used $used s, want 30 ± 2"
+wait_until 5 controller_seconds_are "$u1" "$used" || fail "stage 4 (1): the controller has $(field .seconds_used) s used of $u1, want $used"
+pass "stage 4 (1): after 30 s of traffic, Pause ended the session (paused), the captive check gets 302 again, and the ticket used $used s, on the gateway and on the controller"
+
+# Stage 4 (2) and (8): a minute later, Continue with the cookie.
+sleep 60
+# Meanwhile the second device's ticket passed its valid_until: its session
+# goes on, but once paused it cannot open another one (section 4.7).
+[[ $(portal 2 http://10.10.0.1/) == *"Ou konekte"* ]] || fail "stage 4: the session of $uv ended at its valid_until"
+out=$(portal 2 -i -X POST http://10.10.0.1/pause)
+[[ $out == *"Tikè sa a pa valid ankò."* && $out != *"/continue"* && $out != *"Set-Cookie"* ]] ||
+  fail "stage 4: Pause of $uv past its valid_until does not say it cannot go on, or still offers Continue: $out"
+[[ $(portal 2 -d "code=$uv" http://10.10.0.1/login) == *"Tikè sa a pa valid ankò."* ]] ||
+  fail "stage 4: login with $uv past its valid_until, after a pause, was not refused"
+pass "stage 4: a session in usage mode goes on past its ticket's valid_until; once paused, the page says \"Tikè sa a pa valid ankò.\" without a Continue button, and so does a new login"
+[[ $(portal 1 -o /dev/null -w '%{http_code}' -b /tmp/jar1 -X POST http://10.10.0.1/continue) == 303 ]] ||
+  fail "stage 4 (8): Continue with the cookie did not log in"
+page=$(portal 1 http://10.10.0.1/)
+[[ $page == *"Ou konekte"* && $page == *"Tan ki rete: <b>10 minit</b>"* && $page == *'action="/pause"'* ]] ||
+  fail "stage 4 (2): after a minute of pause, the page does not show 10 minutes left (9.5) and the Pause button: $page"
+(( $(seconds_used "$u1") <= used + 2 )) || fail "stage 4 (2): the pause counted: $(seconds_used "$u1") s used"
+portal 1 -X POST http://10.10.0.1/pause >/dev/null
+out=$(portal 1 -X POST http://10.10.0.1/continue)
+[[ $out == *'action="/login"'* && $out != *"Ou konekte"* ]] || fail "stage 4 (8): Continue without the cookie: $out"
+[[ $(portal_login 1 "$u1") == 303 ]] || fail "stage 4 (8): login with the code after a Pause, without the cookie"
+pass "stage 4 (2): after a minute of pause, Continue logged in again with 10 minutes left (9.5, not 8.5) and the Pause button"
+pass "stage 4 (8): Pause keeps the code in a cookie (HttpOnly, SameSite=Lax, until valid_until); Continue logs in with it, without the code; without it, the code form works"
+
+# Stage 4 (5): the time the gateway is off does not count.
+[[ $(portal_login 1 "$u2") == 303 ]] || fail "stage 4 (5): login with $u2"
+sleep 20
+stop_gateway
+used=$(seconds_used "$u2")
+(( used >= 19 && used <= 23 )) || fail "stage 4 (5): the gateway saved $used s used when it stopped, want about 20"
+sleep 60
+start_gateway
+wait_until 10 logged_in "$client_ip" || fail "stage 4 (5): the session did not come back after the restart"
+sleep 12
+after=$(seconds_used "$u2")
+(( after - used <= 25 )) || fail "stage 4 (5): $after s used 12 s after the restart, from $used: the 60 s off counted"
+pass "stage 4 (5): connected 20 s, the gateway saved $used s when it stopped; 60 s off and 12 s after its restart, $after s, not 80 or more"
+
+# Stage 4 (3) and (9): an hour of usage, paused after a minute with less
+# than 20 KB: none on the client, about 5 KB on the second device (pings
+# of 84 bytes every 2 s, both ways).
+[[ $(portal_login 1 "$i1") == 303 ]] || fail "stage 4 (3): login with $i1"
+[[ $(portal_login 2 "$i2") == 303 ]] || fail "stage 4 (9): login with $i2"
+docker exec -d "$gw" ip netns exec client2 timeout 80 ping -q -i 2 1.1.1.1
+both_ended() { session_ended "$i1" && session_ended "$i2"; }
+wait_until 90 both_ended || fail "stage 4 (3, 9): the sessions without traffic, or with 5 KB a minute, did not end within 90 s"
+for code in "$i1" "$i2"; do
+  read -r reason took bytes <<<"$(last_session "$code" "end_reason, ended_at - started_at, bytes_up + bytes_down" | tr '|' ' ')"
+  [[ $reason == idle ]] && (( took >= 60 && took <= 75 )) ||
+    fail "stage 4 (3, 9): the session of $code ended with $reason after $took s, want idle after 60 to 75 s"
+  [[ $code == "$i1" ]] && quiet=$took
+  [[ $code == "$i2" ]] && { pinged=$took; pinged_bytes=$bytes; }
+done
+(( pinged_bytes > 2000 && pinged_bytes < 25000 )) || fail "stage 4 (9): the second device sent $pinged_bytes bytes, want about 5 KB a minute"
+(( $(seconds_used "$i1") >= 60 )) || fail "stage 4 (3): the idle minute did not count: $(seconds_used "$i1") s used"
+pass "stage 4 (3): without traffic, the session paused (idle) after $quiet s, which counted"
+pass "stage 4 (9): with $pinged_bytes bytes in $pinged s (under 20 KB a minute), the session paused (idle) after $pinged s"
+
+# Stage 4 (4) and (9): no automatic pause with idle_pause_minutes = 0, nor
+# with about 100 KB a minute (828-byte pings every second, both ways).
+[[ $(portal_login 1 "$z0") == 303 ]] || fail "stage 4 (4): login with $z0"
+[[ $(portal_login 2 "$i3") == 303 ]] || fail "stage 4 (9): login with $i3"
+docker exec -d "$gw" ip netns exec client2 timeout 90 ping -q -s 800 -i 1 1.1.1.1
+sleep 90
+session_active "$z0" || fail "stage 4 (4): with idle_pause_minutes = 0, the session ended within 90 s: $(last_session "$z0" end_reason)"
+session_active "$i3" || fail "stage 4 (9): with about 100 KB a minute, the session ended within 90 s: $(last_session "$i3" end_reason)"
+busy=$(last_session "$i3" "bytes_up + bytes_down")
+(( busy > 120000 )) || fail "stage 4 (9): the second device sent $busy bytes in 90 s, want about 150 KB"
+pass "stage 4 (4): with idle_pause_minutes = 0, the session is still active after 90 s without traffic"
+pass "stage 4 (9): with $busy bytes in 90 s (about 100 KB a minute), the session is still active"
+
+# Stage 4 (6): a minute of usage, used 30 s, paused, then 30 s more.
+[[ $(portal_login 1 "$m1") == 303 ]] || fail "stage 4 (6): login with $m1"
+sleep 30
+portal 1 -X POST http://10.10.0.1/pause >/dev/null
+[[ $(last_session "$m1" end_reason) == paused ]] || fail "stage 4 (6): the first session ended with '$(last_session "$m1" end_reason)', want paused"
+[[ $(portal_login 1 "$m1") == 303 ]] || fail "stage 4 (6): login again after the pause"
+expired_m1() { [[ $(last_session "$m1" "coalesce(end_reason, '')") == expired ]]; }
+wait_until 45 expired_m1 || fail "stage 4 (6): the second session did not end with expired within 45 s"
+pass "stage 4 (6): a ticket of a minute in usage mode, used 30 s, paused, then used again, ended (expired) ${waited} s after the second login"
+
+# Stage 4 (7): continuous mode has no Pause button; the gateway's own
+# end-to-end test still checks its expiry.
+[[ $(login_status "$client_ip" "${ten[8]}") == 303 ]] || fail "stage 4 (7): login with ${ten[8]}"
+page=$(portal 1 http://10.10.0.1/)
+[[ $page == *"Ou konekte"* && $page != *"/pause"* ]] || fail "stage 4 (7): the page in continuous mode: $page"
+pass "stage 4 (7): in continuous mode the page has no Pause button"
+
 mark_gateway_log
 stop_gateway
 start_gateway NETACCESS_CLOCK_OFFSET=-8760h
@@ -551,6 +706,8 @@ wait_gateway "$g3" ".online and .clock_skew_ms > -$year_ms - 10000 and .clock_sk
 skew=$(field .clock_skew_ms)
 wait_gateway "$g3" ".last_heartbeat.time < \"2026\"" 5 || fail "no heartbeat from the gateway a year behind: $body"
 first=$(field .last_heartbeat.time)
+# Section 4.5: a login on the gateway a year behind.
+[[ $(login_status "$client_ip" "${ten[7]}") == 303 ]] || fail "4.5: login with ${ten[7]} on the gateway a year behind"
 # The server's ReadTimeout (30 s) must not end the WebSocket.
 sleep 35
 api GET "/v1/gateways/$g3"
@@ -558,6 +715,18 @@ api GET "/v1/gateways/$g3"
 connections=$(gateway_log_since | grep -c "controller: connected to" || true)
 [[ $connections == 1 ]] || fail "the gateway connected $connections times in 35 s, want 1"
 pass "a gateway whose clock is a year behind (NETACCESS_CLOCK_OFFSET=-8760h) connects with its pin (clock_skew_ms $skew); its WebSocket outlives the server's 30 s ReadTimeout, with heartbeats every 30 s"
+t7=$(ticket_id "${ten[7]}")
+sessions_are "${ten[7]}" 1 || fail "4.5: the session of ${ten[7]} is not in the API"
+[[ $(sql "SELECT activated_at >= created_at AND activated_at > now() - interval '2 minutes' AND activated_at <= now()
+  FROM tickets WHERE id = '$t7'") == t ]] ||
+  fail "4.5: ${ten[7]} has activated_at $(sql "SELECT activated_at FROM tickets WHERE id = '$t7'"), want the login's time by the controller's clock"
+[[ $(sql "SELECT started_at < now() - interval '300 days' FROM sessions WHERE ticket_id = '$t7'") == t ]] ||
+  fail "4.5: the session's started_at is not the gateway's: $(sql "SELECT started_at FROM sessions WHERE ticket_id = '$t7'")"
+# The sessions of ${ten[9]} in stage 3 (3) started 2 hours ago, before it
+# existed.
+[[ $(sql "SELECT activated_at = created_at FROM tickets WHERE code = '${ten[9]}'") == t ]] ||
+  fail "4.5: ${ten[9]}, whose sessions say they started before it existed, has activated_at $(sql "SELECT activated_at FROM tickets WHERE code = '${ten[9]}'")"
+pass "section 4.5: a login on the gateway a year behind gave ${ten[7]} an activated_at corrected by the clock skew ($(sql "SELECT activated_at FROM tickets WHERE id = '$t7'")); the session keeps the gateway's started_at; ${ten[9]}, whose sessions say they started before it existed, was activated at its created_at"
 
 # A controller restored from a backup older than the adoption does not know
 # the gateway: it answers 401, which does not revoke the gateway. The gateway
@@ -626,12 +795,16 @@ out=$(docker exec "$gw" env SSL_CERT_FILE=/ca.pem netaccess-gateway adopt -contr
 stop_gateway
 start_gateway SSL_CERT_FILE=/ca.pem
 wait_gateway "$g4" ".online and .tickets_rev == .site_tickets_rev" 30 || fail "(5) the gateway is not online and synced 30 s after its restart: $body"
-# The site's 5015 tickets, but the revoked one, the one past its valid_until,
-# the 3 of a minute and ${ten[9]}, whose sessions of stage 3 (3) started 2
-# hours ago.
-[[ $(gwdb "SELECT count(*) FROM tickets") == 5009 ]] || fail "(5) the new gateway has $(gwdb "SELECT count(*) FROM tickets") tickets, want 5009"
+# The site's 5023 tickets, but the revoked one, the one past its valid_until,
+# the 3 of a minute, and those of stage 4 past their valid_until ($uv) or
+# used up ($m1). ${ten[9]}, whose sessions of stage 3 (3) started 2 hours
+# ago, is not finished: the controller does not activate a ticket before it
+# existed (section 4.5).
+[[ $(gwdb "SELECT count(*) FROM tickets") == 5016 ]] || fail "(5) the new gateway has $(gwdb "SELECT count(*) FROM tickets") tickets, want 5016"
 [[ $(login_status "$client_ip" "${ten[5]}") == 303 ]] || fail "(5) logins are still refused after a new adoption"
-pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online and has the site's 5009 unfinished tickets in ${waited} s, and logins work again"
+pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online and has the site's 5016 unfinished tickets in ${waited} s, and logins work again"
+[[ $(login_status "$client_ip" "${ten[7]}") == 303 ]] || fail "4.5: gateway 4, whose clock is right, refuses ${ten[7]}, used on the gateway a year behind"
+pass "section 4.5: gateway 4, whose clock is right, accepts ${ten[7]}, which the gateway a year behind activated"
 
 # Stage 3, section 4.4: ${ten[2]}, used on gateway 3, now on gateway 4 too.
 t2=$(ticket_id "${ten[2]}")

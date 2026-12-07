@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -61,8 +62,7 @@ func setup(t *testing.T) (*Manager, *store.Store, *fakeFirewall, *time.Time) {
 	t.Cleanup(func() { st.Close() })
 	now := time.Unix(1_800_000_000, 0)
 	fw := newFakeFirewall()
-	m := New(st, fw)
-	m.now = func() time.Time { return now }
+	m := New(st, fw, func() time.Time { return now })
 	return m, st, fw, &now
 }
 
@@ -217,8 +217,7 @@ func TestRestore(t *testing.T) {
 	// Restart after the short ticket ran out.
 	*now = now.Add(10 * time.Minute)
 	fw := newFakeFirewall()
-	restarted := New(st, fw)
-	restarted.now = m.now
+	restarted := New(st, fw, m.now)
 	if err := restarted.Restore(); err != nil {
 		t.Fatal(err)
 	}
@@ -306,8 +305,7 @@ func TestSessionSeconds(t *testing.T) {
 	}
 
 	// Off for 10 minutes: the restored session counts from Restore.
-	m = New(st, newFakeFirewall())
-	m.now = func() time.Time { return *now }
+	m = New(st, newFakeFirewall(), func() time.Time { return *now })
 	*now = now.Add(10 * time.Minute)
 	if err := m.Restore(); err != nil {
 		t.Fatal(err)
@@ -322,5 +320,214 @@ func TestSessionSeconds(t *testing.T) {
 	}
 	if end := events[1].Session; events[1].Event != protocol.EventEnd || end.EndReason != "replaced" || end.Seconds != 39 {
 		t.Fatalf("end report %+v, want replaced after 39 seconds", events[1])
+	}
+}
+
+func usageTicket(code string, minutes, idlePauseMinutes int, validUntil time.Time) protocol.Ticket {
+	return protocol.Ticket{Code: code, TimeMode: protocol.TimeModeUsage, Minutes: minutes,
+		IdlePauseMinutes: idlePauseMinutes, IdleThresholdKBPerMin: 20, ValidUntil: validUntil}
+}
+
+func secondsUsed(t *testing.T, st *store.Store, code string) int64 {
+	t.Helper()
+	ticket, err := st.Ticket(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ticket.SecondsUsed
+}
+
+// In usage mode, time counts only while a session is active: Pause stops it,
+// and so does the gateway being off (section 4.6).
+func TestUsageMode(t *testing.T) {
+	m, st, fw, now := setup(t)
+	validUntil := now.AddDate(0, 0, 90)
+	adopt(t, st, usageTicket("USAGE234", 10, 0, validUntil))
+	if err := m.Login("USAGE234", ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(20 * time.Second)
+	m.Tick()
+	*now = now.Add(10*time.Second + 500*time.Millisecond)
+	if st, ok := m.Status(ip1); !ok || !st.Pausable || st.Left != 9*time.Minute+29*time.Second+500*time.Millisecond {
+		t.Fatalf("status after 30.5 s: %+v, want pausable with 9m29.5s left", st)
+	}
+	p, err := m.Pause(ip1)
+	if err != nil || p.Code != "USAGE234" || p.Left != 570*time.Second || !p.ValidUntil.Equal(validUntil) {
+		t.Fatalf("Pause = %+v, %v, want 570 s left", p, err)
+	}
+	if _, ok := fw.allowed[ip1]; ok || secondsUsed(t, st, "USAGE234") != 30 {
+		t.Fatalf("after Pause: allowed %v, %d seconds used, want none and 30", fw.allowed, secondsUsed(t, st, "USAGE234"))
+	}
+	if events, _ := st.Outbox(0, 10); len(events) != 2 || events[1].Session.EndReason != protocol.EndPaused || events[1].Session.Seconds != 30 {
+		t.Fatalf("outbox %+v, want start and end (paused, 30 s)", events)
+	}
+	if _, err := m.Pause(ip1); !errors.Is(err, ErrNotPausable) {
+		t.Fatalf("Pause without a session = %v, want ErrNotPausable", err)
+	}
+
+	// The pause does not count.
+	*now = now.Add(time.Minute)
+	if p, ok := m.Resumable("USAGE234"); !ok || p.Left != 570*time.Second {
+		t.Fatalf("Resumable after a minute of pause = %+v, %v, want 570 s left", p, ok)
+	}
+	if err := m.Login("USAGE234", ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(20 * time.Second)
+	m.Tick()
+
+	// Nor does the time the gateway is off: a last Tick at its stop, then
+	// counting goes on from Restore.
+	*now = now.Add(5 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.Run(ctx, time.Hour)
+	if got := secondsUsed(t, st, "USAGE234"); got != 55 {
+		t.Fatalf("%d seconds used at the stop, want 55", got)
+	}
+	*now = now.Add(time.Minute)
+	m = New(st, fw, func() time.Time { return *now })
+	if err := m.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(10 * time.Second)
+	m.Tick()
+	if got := secondsUsed(t, st, "USAGE234"); got != 65 {
+		t.Fatalf("%d seconds used 10 s after the restart, want 65", got)
+	}
+}
+
+// A ticket in usage mode ends when its time is used, pauses included.
+func TestUsageModeExpires(t *testing.T) {
+	m, st, fw, now := setup(t)
+	adopt(t, st, usageTicket("USAGE234", 1, 0, now.AddDate(0, 0, 90)))
+	m.Login("USAGE234", ip1, macA)
+	*now = now.Add(30 * time.Second)
+	if _, err := m.Pause(ip1); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Hour)
+	if err := m.Login("USAGE234", ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(20 * time.Second)
+	m.Tick()
+	if _, ok := fw.allowed[ip1]; !ok {
+		t.Fatal("session ended after 50 s of a minute")
+	}
+	*now = now.Add(10 * time.Second)
+	m.Tick()
+	if _, ok := fw.allowed[ip1]; ok {
+		t.Fatal("session still active after 60 s of a minute")
+	}
+	if err := m.Login("USAGE234", ip1, macA); !errors.Is(err, ErrTicketExpired) {
+		t.Fatalf("Login = %v, want ErrTicketExpired", err)
+	}
+	if _, ok := m.Resumable("USAGE234"); ok {
+		t.Fatal("an expired ticket is resumable")
+	}
+}
+
+// The time used on the other gateways of the site counts (section 4.6).
+func TestUsageModeElsewhere(t *testing.T) {
+	m, st, fw, now := setup(t)
+	ticket := usageTicket("USAGE234", 10, 0, now.AddDate(0, 0, 90))
+	ticket.SecondsElsewhere = 540
+	adopt(t, st, ticket)
+	if p, ok := m.Resumable("USAGE234"); !ok || p.Left != time.Minute {
+		t.Fatalf("Resumable = %+v, %v, want a minute left", p, ok)
+	}
+	m.Login("USAGE234", ip1, macA)
+	if st, _ := m.Status(ip1); st.Left != time.Minute {
+		t.Fatalf("status %+v, want a minute left", st)
+	}
+	*now = now.Add(time.Minute)
+	m.Tick()
+	if _, ok := fw.allowed[ip1]; ok {
+		t.Fatal("session still active after the minute left")
+	}
+}
+
+// Continuous mode has no pause.
+func TestPauseContinuous(t *testing.T) {
+	m, st, fw, now := setup(t)
+	adopt(t, st, controllerTicket("KLTCSWDC", now.AddDate(0, 0, 90)))
+	m.Login("KLTCSWDC", ip1, macA)
+	if st, _ := m.Status(ip1); st.Pausable || st.Left != time.Hour {
+		t.Fatalf("status %+v, want not pausable with an hour left", st)
+	}
+	if _, err := m.Pause(ip1); !errors.Is(err, ErrNotPausable) {
+		t.Fatalf("Pause = %v, want ErrNotPausable", err)
+	}
+	if _, ok := fw.allowed[ip1]; !ok {
+		t.Fatal("Pause ended a continuous session")
+	}
+	if _, ok := m.Resumable("KLTCSWDC"); ok {
+		t.Fatal("a continuous ticket is resumable")
+	}
+}
+
+// A session in usage mode pauses after idle_pause_minutes minutes in a row
+// with less than idle_threshold_kb_per_min KB (section 4.6).
+func TestIdlePause(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		idle          int
+		bytesPerTick  uint64 // every 10 s
+		mode          string
+		wantEndedFrom time.Duration // 0: still active after 3 minutes
+	}{
+		{"no traffic", 1, 0, protocol.TimeModeUsage, 60 * time.Second},
+		{"5 KB a minute", 1, 850, protocol.TimeModeUsage, 60 * time.Second},
+		{"100 KB a minute", 1, 17_000, protocol.TimeModeUsage, 0},
+		{"2 idle minutes", 2, 850, protocol.TimeModeUsage, 120 * time.Second},
+		{"idle_pause_minutes 0", 0, 0, protocol.TimeModeUsage, 0},
+		{"continuous", 1, 0, protocol.TimeModeContinuous, 0},
+	} {
+		m, st, fw, now := setup(t)
+		ticket := usageTicket("USAGE234", 60, c.idle, now.AddDate(0, 0, 90))
+		ticket.TimeMode = c.mode
+		adopt(t, st, ticket)
+		m.Login("USAGE234", ip1, macA)
+		start := *now
+		var ended time.Duration
+		for range 18 {
+			*now = now.Add(10 * time.Second)
+			u := fw.usage[ip1]
+			u.Down += c.bytesPerTick
+			fw.usage[ip1] = u
+			m.Tick()
+			if _, ok := fw.allowed[ip1]; !ok {
+				ended = now.Sub(start)
+				break
+			}
+		}
+		if ended != c.wantEndedFrom {
+			t.Errorf("%s: session ended after %v, want %v (0: never)", c.name, ended, c.wantEndedFrom)
+		}
+		if events, _ := st.Outbox(0, 10); c.wantEndedFrom > 0 && (len(events) != 2 || events[1].Session.EndReason != protocol.EndIdle) {
+			t.Errorf("%s: outbox %+v, want an end with idle", c.name, events)
+		}
+	}
+}
+
+// A session in usage mode runs on past valid_until; once paused, its ticket
+// cannot open another one (section 4.7).
+func TestPausePastValidUntil(t *testing.T) {
+	m, st, fw, now := setup(t)
+	adopt(t, st, usageTicket("USAGE234", 10, 0, now.Add(time.Minute)))
+	m.Login("USAGE234", ip1, macA)
+	*now = now.Add(2 * time.Minute)
+	m.Tick()
+	if _, ok := fw.allowed[ip1]; !ok {
+		t.Fatal("session ended at valid_until")
+	}
+	p, err := m.Pause(ip1)
+	if err != nil || !errors.Is(p.Refusal, ErrTicketNotValid) || p.Left != 8*time.Minute {
+		t.Fatalf("Pause = %+v, %v, want 8 minutes left and ErrTicketNotValid", p, err)
+	}
+	if err := m.Login("USAGE234", ip1, macA); !errors.Is(err, ErrTicketNotValid) {
+		t.Fatalf("Login after the pause = %v, want ErrTicketNotValid", err)
 	}
 }

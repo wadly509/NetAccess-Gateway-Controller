@@ -21,7 +21,14 @@ import (
 type Sessions interface {
 	Login(code string, ip netip.Addr, mac net.HardwareAddr) error
 	Status(ip netip.Addr) (session.Status, bool)
+	Pause(ip netip.Addr) (session.Paused, error)
+	Resumable(code string) (session.Paused, bool)
 }
+
+// codeCookie remembers the code of a paused ticket, for the Continue button
+// (section 4.6). The portal is plain HTTP, so it travels in the clear on the
+// WiFi, like the code typed in the login form.
+const codeCookie = "code"
 
 type Server struct {
 	lanIP     netip.Addr
@@ -62,9 +69,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ip := addrPort.Addr().Unmap()
 	switch {
 	case r.URL.Path == "/" && r.Method == http.MethodGet:
-		s.render(w, ip, "")
+		s.render(w, r, ip, "")
 	case r.URL.Path == "/login" && r.Method == http.MethodPost:
-		s.login(w, r, ip)
+		s.login(w, r, ip, r.PostFormValue("code"))
+	case r.URL.Path == "/continue" && r.Method == http.MethodPost:
+		c, err := r.Cookie(codeCookie)
+		if err != nil {
+			s.render(w, r, ip, "Antre kòd tikè a.")
+			return
+		}
+		s.login(w, r, ip, c.Value)
+	case r.URL.Path == "/pause" && r.Method == http.MethodPost:
+		s.pause(w, r, ip)
 	default:
 		http.NotFound(w, r)
 	}
@@ -79,39 +95,77 @@ const (
 	failureWindow = time.Minute
 )
 
-func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
+func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr, code string) {
 	mac, err := s.lookupMAC(ip)
 	if err != nil {
 		log.Printf("portal: %v", err)
-		s.render(w, ip, msgFailed)
+		s.render(w, r, ip, msgFailed)
 		return
 	}
 	attempt, ok := s.countAttempt(ip)
 	if !ok {
-		s.render(w, ip, "Twòp kòd ki pa bon. Tann 1 minit epi eseye ankò.")
+		s.render(w, r, ip, "Twòp kòd ki pa bon. Tann 1 minit epi eseye ankò.")
 		return
 	}
-	err = s.sessions.Login(r.PostFormValue("code"), ip, mac)
-	switch {
-	case err == nil:
+	err = s.sessions.Login(code, ip, mac)
+	if err == nil {
 		s.forgetAttempt(ip, attempt)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
-	case errors.Is(err, session.ErrInvalidTicket):
-		s.render(w, ip, "Kòd sa a pa bon.")
-	case errors.Is(err, session.ErrTicketExpired):
-		s.render(w, ip, "Tikè sa a ekspire.")
-	case errors.Is(err, session.ErrQuotaExceeded):
-		s.render(w, ip, "Tikè sa a fin itilize tout done li.")
-	case errors.Is(err, session.ErrTicketRevoked):
-		s.render(w, ip, "Tikè sa a anile.")
-	case errors.Is(err, session.ErrTicketNotValid):
-		s.render(w, ip, "Tikè sa a pa valid ankò.")
-	case errors.Is(err, session.ErrGatewayRevoked):
-		s.render(w, ip, "Gateway sa a pa aktive.")
-	default:
-		log.Printf("portal: login from %s: %v", ip, err)
-		s.render(w, ip, msgFailed)
+		return
 	}
+	msg := refusal(err)
+	if msg == "" {
+		log.Printf("portal: login from %s: %v", ip, err)
+		msg = msgFailed
+	}
+	s.render(w, r, ip, msg)
+}
+
+// refusal returns what the page says of a refused login, or "" for another
+// error.
+func refusal(err error) string {
+	switch {
+	case errors.Is(err, session.ErrInvalidTicket):
+		return "Kòd sa a pa bon."
+	case errors.Is(err, session.ErrTicketExpired):
+		return "Tikè sa a ekspire."
+	case errors.Is(err, session.ErrQuotaExceeded):
+		return "Tikè sa a fin itilize tout done li."
+	case errors.Is(err, session.ErrTicketRevoked):
+		return "Tikè sa a anile."
+	case errors.Is(err, session.ErrTicketNotValid):
+		return "Tikè sa a pa valid ankò."
+	case errors.Is(err, session.ErrGatewayRevoked):
+		return "Gateway sa a pa aktive."
+	}
+	return ""
+}
+
+// pause pauses the device's session, and keeps its code in a cookie until
+// the ticket's valid_until, for the Continue button. The page answers the
+// POST itself, so that it shows the time left even if the browser drops the
+// cookie. A ticket that cannot open a session again, past its valid_until
+// for example, gets neither: the page says why.
+func (s *Server) pause(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
+	p, err := s.sessions.Pause(ip)
+	if err != nil {
+		if !errors.Is(err, session.ErrNotPausable) {
+			log.Printf("portal: pause from %s: %v", ip, err)
+		}
+		s.render(w, r, ip, "")
+		return
+	}
+	if p.Refusal != nil {
+		msg := refusal(p.Refusal)
+		if msg == "" {
+			msg = msgFailed
+		}
+		s.render(w, r, ip, msg)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: codeCookie, Value: p.Code, Path: "/", Expires: p.ValidUntil,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	s.show(w, pageData{Paused: true, Minutes: minutes(p.Left)})
 }
 
 // countAttempt counts a login attempt from ip as a failure until it succeeds,
@@ -157,23 +211,42 @@ func (s *Server) forgetAttempt(ip netip.Addr, attempt time.Time) {
 type pageData struct {
 	Error    string
 	LoggedIn bool
+	Pausable bool  // logged in, in usage mode: the page has a Pause button
+	Paused   bool  // a paused ticket: the page has a Continue button
 	Minutes  int   // time left
 	UsedMB   int64 // data used
 	DataMB   int   // data limit, 0 means unlimited
 }
 
-func (s *Server) render(w http.ResponseWriter, ip netip.Addr, errMsg string) {
+// render shows the device's session, or the login form. With the cookie of
+// a paused ticket, the form comes after its time left and a Continue button.
+func (s *Server) render(w http.ResponseWriter, r *http.Request, ip netip.Addr, errMsg string) {
 	data := pageData{Error: errMsg}
 	if st, ok := s.sessions.Status(ip); ok {
 		data.LoggedIn = true
-		data.Minutes = int(math.Ceil(time.Until(st.ExpiresAt).Minutes()))
+		data.Pausable = st.Pausable
+		data.Minutes = minutes(st.Left)
 		data.UsedMB = st.BytesUsed >> 20
 		data.DataMB = st.DataMB
+	} else if c, err := r.Cookie(codeCookie); err == nil {
+		if p, ok := s.sessions.Resumable(c.Value); ok {
+			data.Paused = true
+			data.Minutes = minutes(p.Left)
+		}
 	}
+	s.show(w, data)
+}
+
+func (s *Server) show(w http.ResponseWriter, data pageData) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := page.Execute(w, data); err != nil {
 		log.Printf("portal: render: %v", err)
 	}
+}
+
+// minutes rounds a time left up to whole minutes.
+func minutes(left time.Duration) int {
+	return int(math.Ceil(left.Minutes()))
 }
 
 var page = template.Must(template.New("page").Parse(`<!doctype html>
@@ -189,6 +262,8 @@ h1{font-size:1.3em;margin:0 0 16px}
 input,button{width:100%;box-sizing:border-box;font-size:1.1em;padding:12px;border-radius:8px}
 input{border:1px solid #d0d5dd;text-transform:uppercase;letter-spacing:2px;margin-bottom:12px}
 button{border:0;background:#1570ef;color:#fff}
+button.pause{background:#475467}
+form+form{margin-top:16px}
 .error{color:#b42318}
 </style>
 </head>
@@ -198,8 +273,18 @@ button{border:0;background:#1570ef;color:#fff}
 <h1>Ou konekte ✓</h1>
 <p>Tan ki rete: <b>{{.Minutes}} minit</b></p>
 <p>Done itilize: <b>{{.UsedMB}} MB{{if .DataMB}} / {{.DataMB}} MB{{end}}</b></p>
+{{if .Pausable}}
+<p>Kanpe sere tan ki rete a pou pita.</p>
+<form method="post" action="/pause"><button class="pause">Kanpe</button></form>
+{{end}}
+{{else}}
+{{if .Paused}}
+<h1>Koneksyon an kanpe</h1>
+<p>Tan ki rete: <b>{{.Minutes}} minit</b>. Antre kòd ou ankò pou w kontinye.</p>
+<form method="post" action="/continue"><button>Kontinye</button></form>
 {{else}}
 <h1>Byenvini sou WiFi a</h1>
+{{end}}
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
 <form method="post" action="/login">
 <input name="code" placeholder="Kòd tikè a" autocomplete="off" autocapitalize="characters" required>

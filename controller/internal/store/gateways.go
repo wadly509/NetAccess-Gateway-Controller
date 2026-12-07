@@ -191,9 +191,11 @@ func (s *Store) GatewayHello(ctx context.Context, id, version string, clockSkewM
 	return h, err
 }
 
-// GatewayHeartbeat keeps the latest heartbeat of a gateway, for the dashboard.
-func (s *Store) GatewayHeartbeat(ctx context.Context, id string, data []byte, now time.Time) error {
-	_, err := s.pool.Exec(ctx, `UPDATE gateways SET last_heartbeat = $2, last_seen_at = $3 WHERE id = $1::uuid`, id, data, now)
+// GatewayHeartbeat keeps the latest heartbeat of a gateway, for the
+// dashboard, and the gateway's clock skew it gives (section 4.5).
+func (s *Store) GatewayHeartbeat(ctx context.Context, id string, data []byte, clockSkewMS int64, now time.Time) error {
+	_, err := s.pool.Exec(ctx, `UPDATE gateways SET last_heartbeat = $2, clock_skew_ms = $3, last_seen_at = $4 WHERE id = $1::uuid`,
+		id, data, clockSkewMS, now)
 	return err
 }
 

@@ -95,7 +95,11 @@ sudo netaccess-gateway tickets list
 
 - Tikè kontwolè a gen yon `valid_until` (90 jou pa defo): apre dat sa a, yon tikè ki poko aktive jwenn "Tikè sa a pa valid ankò.".
 - Lè l demare epi chak jou, gateway la efase tikè ki fini depi plis pase 30 jou e ki gen `valid_until` ki pase (anvan sa, yo jwenn "Tikè sa a ekspire."). Yon tikè lokal pa gen `valid_until`, kidonk li efase apre 30 jou.
-- **Mòd itilizasyon:** gateway la poko konte tan sesyon yo (Etap 4), kidonk yon tikè an mòd itilizasyon pa fini pa tan, sèlman pa done, `valid_until` oswa anilasyon.
+- **Mòd itilizasyon** (tikè kontwolè a sèlman): tan an konte sèlman pandan yon sesyon aktif, ak revèy monotonik la. Tan pandan gateway la etenn pa konte. Tan yo itilize sou lòt gateway sit la (`seconds_elsewhere`) konte tou.
+  - Paj "Ou konekte" a gen yon bouton **Kanpe** (`POST /pause`): sesyon an fini ak `paused`, e paj la montre tan ki rete a.
+  - Portal la sonje kòd la nan yon cookie (`code`, `HttpOnly`, `SameSite=Lax`, jiska `valid_until`). Bouton **Kontinye** a (`POST /continue`) rekonekte san kòd la. Fòm kòd la toujou la si navigatè a efase cookie a.
+  - **Kanpe otomatik:** sesyon an fini ak `idle` apre `idle_pause_minutes` minit youn dèyè lòt ak mwens pase `idle_threshold_kb_per_min` KB (toude direksyon). `0` minit = janm.
+  - Apre `valid_until`, yon tikè an pòz pa ka rekonekte, men yon sesyon ki aktif kontinye jiska limit li.
 
 ## Limit nou konnen
 

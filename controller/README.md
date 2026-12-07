@@ -2,12 +2,13 @@
 
 Kontwolè santral NetAccess la: dashboard, API ak baz done Postgres. Konsepsyon an nan [docs/controller-konsepsyon.md](../docs/controller-konsepsyon.md).
 
-**Kote nou ye:** Etap 3.
+**Kote nou ye:** Etap 4.
 - Migrasyon Postgres yo, `/healthz`, login API ak `audit_log` (Etap 0).
 - TLS: sètifika pa l ak anprent li (mòd lokal), oswa Let's Encrypt (mòd cloud).
 - Sit ak gateway, adopsyon, WebSocket gateway yo (online/offline, heartbeat), anile (Etap 1).
 - Plan, pakèt tikè, anile tikè, ak `tickets.sync` bay gateway yo (Etap 2).
-- Rapò sesyon (`session.report` atravè outbox gateway la, `usage.report` chak minit), done pa è nan `usage`, fizyon tikè ki itilize sou plizyè gateway, retansyon 90 jou (Etap 3).
+- Rapò sesyon (`session.report` atravè outbox gateway la, `usage.report` chak minit), done pa è nan `usage`, fizyon tikè ki itilize sou plizyè gateway, retansyon 90 jou (Etap 3). `activated_at` yon tikè soti nan lè login nan dapre kontwolè a: lè gateway la korije ak `clock_skew_ms` li.
+- Mòd itilizasyon: `seconds_used` tikè yo se sòm tan konekte sou tout gateway sit la (Etap 4). Kanpe, Kontinye ak kanpe otomatik fèt sou gateway la.
 
 ## Devlopman (sou Mac la)
 

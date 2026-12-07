@@ -25,6 +25,9 @@ var (
 	ErrTicketRevoked  = errors.New("ticket revoked")
 	ErrTicketNotValid = errors.New("ticket past its valid_until")
 	ErrGatewayRevoked = errors.New("gateway revoked by its controller")
+	// ErrNotPausable refuses Pause: the device has no session, or its ticket
+	// counts time continuously.
+	ErrNotPausable = errors.New("no session to pause")
 )
 
 // refusals gives the login error for each reason a ticket refuses sessions.
@@ -48,9 +51,20 @@ type Firewall interface {
 
 // Status describes a device's active session.
 type Status struct {
-	ExpiresAt time.Time
+	Left      time.Duration // time left on the ticket
 	BytesUsed int64
-	DataMB    int // 0 means unlimited
+	DataMB    int  // 0 means unlimited
+	Pausable  bool // usage mode: the device may pause (section 4.6)
+}
+
+// Paused describes a ticket in usage mode whose session paused.
+type Paused struct {
+	Code       string
+	Left       time.Duration
+	ValidUntil time.Time // zero means no limit
+	// Refusal is why the ticket cannot open a session again, such as
+	// ErrTicketNotValid past its valid_until, or nil.
+	Refusal error
 }
 
 type Manager struct {
@@ -63,10 +77,25 @@ type Manager struct {
 	// counted holds, for each active session, the time up to which its
 	// connected seconds are counted.
 	counted map[int64]time.Time
+	// windows holds each active session's current minute, for the automatic
+	// pause.
+	windows map[int64]*idleWindow
 }
 
-func New(st *store.Store, fw Firewall) *Manager {
-	return &Manager{store: st, fw: fw, now: time.Now, last: map[netip.Addr]netfw.Usage{}, counted: map[int64]time.Time{}}
+// idleWindow counts a session's traffic in its current minute, and the
+// minutes in a row it had less than its ticket's threshold.
+type idleWindow struct {
+	start   time.Time
+	bytes   int64
+	minutes int
+}
+
+// New returns a manager whose clock is now: time.Now, or a shifted clock for
+// tests of a gateway whose clock is wrong. Connected time is measured on its
+// monotonic clock all the same.
+func New(st *store.Store, fw Firewall, now func() time.Time) *Manager {
+	return &Manager{store: st, fw: fw, now: now, last: map[netip.Addr]netfw.Usage{},
+		counted: map[int64]time.Time{}, windows: map[int64]*idleWindow{}}
 }
 
 // Restore allows again the sessions that were active before a restart, and
@@ -99,7 +128,7 @@ func (m *Manager) Restore() error {
 			return err
 		}
 		m.last[ip] = netfw.Usage{}
-		m.counted[s.ID] = m.now()
+		m.track(s.ID, m.now())
 	}
 	return nil
 }
@@ -127,11 +156,8 @@ func (m *Manager) Login(code string, ip netip.Addr, mac net.HardwareAddr) error 
 		return err
 	}
 	now := m.now()
-	if reason := t.State().Refusal(now); reason != "" {
-		if err, ok := refusals[reason]; ok {
-			return err
-		}
-		return fmt.Errorf("ticket %s refused: %s", code, reason)
+	if err := refusal(t, now); err != nil {
+		return err
 	}
 	sessions, err := m.store.ActiveSessions()
 	if err != nil {
@@ -152,9 +178,15 @@ func (m *Manager) Login(code string, ip netip.Addr, mac net.HardwareAddr) error 
 	if err != nil {
 		return errors.Join(err, m.fw.Revoke(ip, mac))
 	}
-	m.counted[id] = now
+	m.track(id, now)
 	log.Printf("session: %s (%s) logged in with ticket %s", ip, mac, code)
 	return nil
+}
+
+// track starts counting a session's connected time and idle minutes at now.
+func (m *Manager) track(id int64, now time.Time) {
+	m.counted[id] = now
+	m.windows[id] = &idleWindow{start: now}
 }
 
 // Status returns the active session of the device at ip, if there is one.
@@ -175,13 +207,82 @@ func (m *Manager) Status(ip netip.Addr) (Status, bool) {
 			log.Printf("session: status of %s: %v", ip, err)
 			return Status{}, false
 		}
-		return Status{ExpiresAt: t.ExpiresAt(), BytesUsed: t.BytesUsed, DataMB: t.DataMB}, true
+		now := m.now()
+		return Status{Left: timeLeft(t, now.Sub(m.counted[s.ID]), now), BytesUsed: t.BytesUsed, DataMB: t.DataMB,
+			Pausable: t.TimeMode == protocol.TimeModeUsage}, true
 	}
 	return Status{}, false
 }
 
-// Tick adds the traffic counted since the previous call to each session and
-// ends the sessions whose ticket ran out of time or data.
+// Pause ends the session of the device at ip with "paused", if its ticket is
+// in usage mode: its time stops until it logs in again (section 4.6).
+func (m *Manager) Pause(ip netip.Addr) (Paused, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sessions, err := m.store.ActiveSessions()
+	if err != nil {
+		return Paused{}, err
+	}
+	for _, s := range sessions {
+		if s.IP != ip.String() {
+			continue
+		}
+		t, err := m.store.Ticket(s.TicketCode)
+		if err != nil {
+			return Paused{}, err
+		}
+		if t.TimeMode != protocol.TimeModeUsage {
+			break
+		}
+		if err := m.end(s, protocol.EndPaused); err != nil {
+			return Paused{}, err
+		}
+		if t, err = m.store.Ticket(s.TicketCode); err != nil {
+			return Paused{}, err
+		}
+		now := m.now()
+		return Paused{Code: t.Code, Left: timeLeft(t, 0, now), ValidUntil: t.ValidUntil, Refusal: refusal(t, now)}, nil
+	}
+	return Paused{}, ErrNotPausable
+}
+
+// Resumable returns the ticket with the code if it is in usage mode and can
+// open a session, for the portal's Continue button.
+func (m *Manager) Resumable(code string) (Paused, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, err := m.store.Ticket(code)
+	if err != nil || t.TimeMode != protocol.TimeModeUsage || refusal(t, m.now()) != nil {
+		return Paused{}, false
+	}
+	return Paused{Code: t.Code, Left: timeLeft(t, 0, m.now()), ValidUntil: t.ValidUntil}, true
+}
+
+// refusal returns why the ticket cannot open a session, or nil.
+func refusal(t store.Ticket, now time.Time) error {
+	reason := t.State().Refusal(now)
+	if reason == "" {
+		return nil
+	}
+	if err, ok := refusals[reason]; ok {
+		return err
+	}
+	return fmt.Errorf("ticket %s refused: %s", t.Code, reason)
+}
+
+// timeLeft returns the time left on a ticket. In usage mode, uncounted is
+// the connected time of its session not counted yet.
+func timeLeft(t store.Ticket, uncounted time.Duration, now time.Time) time.Duration {
+	if t.TimeMode == protocol.TimeModeUsage {
+		used := time.Duration(t.SecondsUsed+t.SecondsElsewhere)*time.Second + uncounted
+		return max(0, time.Duration(t.Minutes)*time.Minute-used)
+	}
+	return max(0, t.ExpiresAt().Sub(now))
+}
+
+// Tick adds the traffic and connected time counted since the previous call
+// to each session, ends the sessions whose ticket ran out of time or data,
+// and pauses the idle ones.
 func (m *Manager) Tick() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -211,13 +312,40 @@ func (m *Manager) Tick() error {
 		if err != nil {
 			return err
 		}
-		if reason := endReason(t, now); reason != "" {
+		reason := endReason(t, now)
+		if reason == "" && m.idle(s.ID, t, up+down, now) {
+			reason = protocol.EndIdle
+		}
+		if reason != "" {
 			if err := m.end(s, reason); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// idle adds a session's traffic to its current minute, and reports whether
+// it had idle_pause_minutes minutes in a row with less than
+// idle_threshold_kb_per_min KB, both directions together (section 4.6). A
+// minute ends at the first Tick a minute or more after it started. A
+// threshold of 0 means no traffic at all. Only usage mode pauses.
+func (m *Manager) idle(id int64, t store.Ticket, bytes int64, now time.Time) bool {
+	w := m.windows[id]
+	if t.TimeMode != protocol.TimeModeUsage || t.IdlePauseMinutes <= 0 || w == nil {
+		return false
+	}
+	w.bytes += bytes
+	if now.Sub(w.start) < time.Minute {
+		return false
+	}
+	if w.bytes < max(int64(t.IdleThresholdKBPerMin)<<10, 1) {
+		w.minutes++
+	} else {
+		w.minutes = 0
+	}
+	w.start, w.bytes = now, 0
+	return w.minutes >= t.IdlePauseMinutes
 }
 
 // Clean deletes the tickets finished for more than 30 days, with their
@@ -232,7 +360,8 @@ func (m *Manager) Clean() error {
 	return err
 }
 
-// Run calls Tick every interval, and Clean every day, until ctx is done.
+// Run calls Tick every interval, and Clean every day, until ctx is done. A
+// last Tick then saves the time and traffic counted since the previous one.
 func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -241,6 +370,9 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	for {
 		select {
 		case <-ctx.Done():
+			if err := m.Tick(); err != nil {
+				log.Printf("session: %v", err)
+			}
 			return
 		case <-ticker.C:
 			if err := m.Tick(); err != nil {
@@ -267,6 +399,7 @@ func (m *Manager) end(s store.Session, reason string) error {
 	now := m.now()
 	seconds := m.seconds(s.ID, now)
 	delete(m.counted, s.ID)
+	delete(m.windows, s.ID)
 	return m.store.EndSession(s.ID, now, reason, seconds)
 }
 

@@ -1,6 +1,6 @@
 # NetAccess Controller: dokiman konsepsyon
 
-> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0, 1, 2 ak 3 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3). Etap 2 revize: gateway la efase yon tikè fini sèlman si `valid_until` li pase tou (4.8).
+> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 a 4 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3). Etap 2 revize: gateway la efase yon tikè fini sèlman si `valid_until` li pase tou (4.8). Etap 3 revize: kontwolè a korije `activated_at` ak lè gateway la (4.5).
 > **Baz:** Gateway MVP a (`gateway/`, commit `59c0e7f`).
 
 **Sa ki chanje nan vèsyon 2:**
@@ -591,7 +591,12 @@ Mòd **kontini** an depann de lè gateway la (`activated_at + minutes`).
 
 - **Machin san RTC.** Kèk machin, tankou Raspberry Pi 4, pa gen RTC ak pil. Apre yon koupi kouran, lè a retounen sou dènye lè `systemd-timesyncd` te sere, epi l rete la jiskaske NTP mache. San entènèt (pa egzanp, yon sit an mòd lokal), NTP pa janm mache.
 - **Rezilta a.** Si yon kliyan konekte pandan lè a an reta, epi apre sa lè a sote pou pi devan, tikè a ka parèt ekspire twò bonè.
-- **Sa kontwolè a fè.** Li kalkile `clock_skew_ms` ak `time` ki nan `hello` ak `heartbeat`. Dashboard la montre yon alèt si diferans lan depase 1 minit. Kontwolè a kenbe lè gateway la (`started_at`) jan li ye, ansanm ak `received_at` pa l.
+- **Sa kontwolè a fè.** Li kalkile `clock_skew_ms` (lè gateway la mwens lè kontwolè a) ak `time` ki nan `hello` ak chak `heartbeat`. Dashboard la montre yon alèt si diferans lan depase 1 minit. Kontwolè a kenbe lè gateway la (`started_at`) jan li ye, ansanm ak `received_at` pa l.
+- **Sit ak plizyè gateway.** San koreksyon, yon gateway an reta ta voye yon `activated_at` nan pase bay kontwolè a, e tout gateway sit la ta kwè yon tikè kontini ekspire. Kidonk, lè kontwolè a resevwa premye rapò yon sesyon, li kalkile kòmansman sesyon an dapre pwòp lè pa l:
+  - `started_at` gateway la mwens dènye `clock_skew_ms` li (`hello` oswa `heartbeat`);
+  - li mete rezilta a nan limit [`tickets.created_at`, `received_at`]: yon tikè pa ka aktive anvan li egziste, ni apre rapò a rive;
+  - `activated_at` tikè a se pi piti valè sa a sou tout sesyon li yo. `sessions.started_at` kenbe lè gateway la.
+- **Limit koreksyon an.** Li sèvi ak dènye `clock_skew_ms` la, pa sa ki te la lè sesyon an te kòmanse. Si lè gateway la chanje pandan l offline (NTP retounen), yon rapò ki rive pita ka gen yon koreksyon ki pa bon. Limit [`created_at`, `received_at`] la anpeche pi gwo erè yo. `replaced_at` (4.4) toujou soti nan lè gateway yo: Etap 6 ap regle sa.
 
 **Solisyon (desizyon K5):** mòd **itilizasyon** an (4.6) pa depann de lè a. Pou yon sit san entènèt sou yon machin san RTC, sèvi ak plan an mòd itilizasyon, oswa ak materyèl ki gen RTC (Pi 5 ak pil).
 
@@ -615,6 +620,7 @@ Mòd kontini an se sa gateway la fè jodi a.
 - Nan chak `Tick` (chak 10 s), pou chak sesyon aktif, gateway la ajoute tan ki pase depi dènye `Tick` la nan `sessions.seconds` ak `tickets.seconds_used`, epi l sere yo nan SQLite.
 - Li mezire tan sa a ak revèy monotonik Go a (`time.Since`), pa ak lè sistèm nan. Si lè a sote (NTP, koupi kouran), sa pa chanje anyen.
 - Lè yon sesyon fini (Kanpe, kanpe otomatik, oswa nenpòt lòt rezon), gateway la konte tou segonn ki pase depi dènye `Tick` la.
+- Lè gateway la kanpe nòmalman (`systemctl stop`, rekòmansman), li fè yon dènye `Tick` pou l sere tan ak done ki konte depi `Tick` anvan an. Apre yon koupi kouran, li ka pèdi jiska 10 s.
 - **Tan pandan gateway la etenn pa konte:** apre yon rekòmansman, gateway la rekòmanse konte depi `Restore()`. Se sa ki rezoud pwoblèm RTC a natirèlman.
 - Gateway la konte `seconds` pou sesyon nan toude mòd yo (pou estatistik), men se sèlman mòd itilizasyon an ki itilize l pou fini tikè a.
 
@@ -622,12 +628,15 @@ Mòd kontini an se sa gateway la fè jodi a.
 
 - An mòd itilizasyon, paj "Ou konekte" a montre tan ki rete a ak yon bouton **Kanpe**.
 - Bouton an voye `POST /pause`. Gateway la fini sesyon an ak `end_reason = "paused"` (li retire aparèy la nan firewall la), epi l sere tan an.
-- Paj la montre "Tan ki rete: 37 minit. Antre kòd ou ankò pou w kontinye." ak fòm login nan.
+- Paj la montre "Tan ki rete: 37 minit. Antre kòd ou ankò pou w kontinye." ak fòm login nan. Se repons `POST /pause` la menm ki montre paj sa a, kidonk tan ki rete a parèt menm si navigatè a pa kenbe cookie.
+- Si tikè a pa ka louvri yon lòt sesyon (pa egzanp, `valid_until` li pase pandan sesyon an, 4.7), paj la di poukisa ("Tikè sa a pa valid ankò."), san bouton **Kontinye** e san cookie.
 - Kliyan an rekonekte ak menm kòd la, sou menm gateway la oswa sou yon lòt gateway nan sit la.
 
 **Amelyorasyon pou Etap 4 (a): bouton Kontinye.**
 - Lè kliyan an klike **Kanpe**, portal la sere kòd la nan yon cookie (`HttpOnly`, `SameSite=Lax`, jiska `valid_until` tikè a).
 - Paj la montre yon bouton **Kontinye** ki rekonekte ak kòd sa a, san kliyan an pa bezwen tape l ankò. Fòm kòd la rete anba l.
+  - Bouton an voye `POST /continue`, e gateway la li kòd la nan cookie a (non an: `code`). Sa konte kòm yon tantativ login, menm jan ak fòm nan.
+  - `GET /` montre menm paj la (tan ki rete ak **Kontinye**) toutotan cookie a la e tikè a ka louvri yon sesyon.
 - **Limit 1:** portal la an HTTP, kidonk cookie a pase an klè sou WiFi a. Sa pa chanje anyen parapò ak jodi a, paske kòd la deja pase an klè nan fòm login nan.
 - **Limit 2:** sou kèk telefòn, mini-navigatè portal la efase cookie yo lè l fèmen. Lè sa a, fòm kòd la sèvi kòm rezèv.
 
@@ -639,8 +648,10 @@ Mòd kontini an se sa gateway la fè jodi a.
 - `idle_pause_minutes = 0` dezaktive kanpe otomatik.
 
 **Amelyorasyon pou Etap 4 (b): limit trafik.**
-- Kanpe otomatik la pa tann 0 okte ankò. Yon minit konte kòm "san trafik" lè sesyon an fè mwens pase `plans.idle_threshold_kb_per_min` KB nan minit sa a (toude direksyon ansanm). Valè pa defo a se 20.
+- Kanpe otomatik la pa tann 0 okte ankò. Yon minit konte kòm "san trafik" lè sesyon an fè mwens pase `plans.idle_threshold_kb_per_min` KB nan minit sa a (toude direksyon ansanm). Valè pa defo a se 20. Ak 0, se sèlman yon minit san okenn okte ki konte.
 - Sesyon an kanpe apre `idle_pause_minutes` minit konsa youn dèyè lòt. Konsa, yon telefòn nan pòch, ki voye sèlman ti trafik an awyè, kanpe tou.
+- **Kijan gateway la mezire yon minit.** Premye minit lan kòmanse ak login nan (oswa `Restore()`). Yon minit fini nan premye `Tick` ki vini 60 s oswa plis apre l kòmanse, kidonk li dire 60 a 70 s. Pwochen minit lan kòmanse la. Ak `idle_pause_minutes = 1`, sesyon an kanpe ant 60 ak 70 s.
+- Se sèlman mòd itilizasyon an ki kanpe otomatikman.
 - **Done yo deja la depi Etap 2:**
   - migrasyon `0003` ajoute `plans.idle_threshold_kb_per_min` (`integer NOT NULL DEFAULT 20`) epi l kopye l sou `tickets`;
   - chan `idle_threshold_kb_per_min` la nan tikè `tickets.sync` yo, e gateway la sere l. Li pral nan plan `config.push` yo nan Etap 5;
@@ -1062,11 +1073,13 @@ rezo Docker "netaccess-e2e"
 4. Si gateway la rekòmanse pandan l offline, outbox la toujou la apre.
 5. **Retansyon:** de sesyon yon tikè fini chanje dat nan Postgres, youn a 91 jou, lòt la a 89 jou. Yon sesyon 91 jou yon tikè ki toujou valid chanje tou. Apre kontwolè a rekòmanse, se sèlman premye a ki disparèt.
 6. **Fizyon (4.4):** yon tikè ki te itilize sou yon gateway itilize sou yon lòt. Li jwenn yon nouvo `rev`, e dezyèm gateway la resevwa `seconds_elsewhere`, `bytes_elsewhere` ak `replaced_at` premye a.
+7. **Lè gateway la (4.5, Etap 3 revize):** yon gateway ki an reta 1 ane fè yon login. `activated_at` tikè a se lè login nan dapre kontwolè a, pa anvan `created_at`, epi sesyon an kenbe `started_at` gateway la. Yon dezyèm gateway ki gen bon lè aksepte tikè a.
 
-### Etap 4: Mòd itilizasyon (Kanpe, kanpe otomatik)
+### Etap 4: Mòd itilizasyon (Kanpe, kanpe otomatik) (fèt)
 
 - **Gateway:** konte tan monotonik, `POST /pause`, bouton **Kontinye** ak cookie (4.6, amelyorasyon a), kanpe otomatik ak limit trafik (4.6, amelyorasyon b), paj portal pou mòd itilizasyon.
 - **Kontwolè:** `seconds_used` sou tikè yo.
+- **E2E:** tès yo nan e2e kontwolè a, paske se kontwolè a ki kreye tikè an mòd itilizasyon. Yon dezyèm aparèy (macvlan, ak pwòp MAC li) fè tès ki tann yo an paralèl. Trafik yo se ping: ~5 KB pa minit (84 okte chak 2 s, toude direksyon) ak ~100 KB pa minit (828 okte chak segonn).
 
 **Tès e2e** (plan an mòd itilizasyon, 10 minit):
 1. **Kanpe:**
@@ -1100,6 +1113,7 @@ rezo Docker "netaccess-e2e"
 9. **Limit trafik** (`idle_pause_minutes = 1`, `idle_threshold_kb_per_min = 20`):
    - ak ~5 KB pa minit, sesyon an kanpe (`idle`) ant 60 ak 75 s;
    - ak ~100 KB pa minit, li toujou aktif apre 90 s.
+10. **`valid_until` (4.7):** yon sesyon ki te kòmanse anvan `valid_until` kontinye apre dat la. Apre **Kanpe**, paj la di "Tikè sa a pa valid ankò." san bouton **Kontinye**, e yon nouvo login jwenn menm mesaj la.
 
 ### Etap 5: Config (`config.push`)
 

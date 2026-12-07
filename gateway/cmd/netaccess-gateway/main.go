@@ -82,11 +82,15 @@ func runGateway(args []string) error {
 	}
 	defer st.Close()
 
+	now, err := clock()
+	if err != nil {
+		return err
+	}
 	fw := netfw.New(cfg)
 	if err := fw.Setup(); err != nil {
 		return err
 	}
-	sessions := session.New(st, fw)
+	sessions := session.New(st, fw, now)
 	if err := sessions.Restore(); err != nil {
 		return err
 	}
@@ -113,9 +117,11 @@ func runGateway(args []string) error {
 	go func() { errc <- dnsmasq.Run(ctx, dnsmasqConf) }()
 	go func() { errc <- dnsmasq.Run(ctx, captiveConf) }()
 	go func() { errc <- srv.ListenAndServe() }()
-	go sessions.Run(ctx, 10*time.Second)
+	// Its last Tick saves the time counted, before the database closes.
+	ticked := make(chan struct{})
+	go func() { sessions.Run(ctx, 10*time.Second); close(ticked) }()
 	log.Printf("gateway running: LAN %s on %s, WAN on %s", cfg.LANAddress, cfg.LANInterface, cfg.WANInterface)
-	if err := connectController(ctx, cfg, st, sessions); err != nil {
+	if err := connectController(ctx, cfg, st, sessions, now); err != nil {
 		return err
 	}
 
@@ -128,12 +134,13 @@ func runGateway(args []string) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
+	<-ticked
 	return err
 }
 
 // connectController starts the link to the controller the gateway adopted,
 // if any.
-func connectController(ctx context.Context, cfg *config.Config, st *store.Store, sessions *session.Manager) error {
+func connectController(ctx context.Context, cfg *config.Config, st *store.Store, sessions *session.Manager, now func() time.Time) error {
 	id, err := st.Identity()
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -144,10 +151,6 @@ func connectController(ctx context.Context, cfg *config.Config, st *store.Store,
 	case !id.RevokedAt.IsZero():
 		log.Print("controller: this gateway was revoked; new logins are refused until it adopts a controller again")
 		return nil
-	}
-	now, err := clock()
-	if err != nil {
-		return err
 	}
 	state := func() protocol.Heartbeat {
 		active, _ := st.ActiveSessions()
@@ -176,11 +179,11 @@ func connectController(ctx context.Context, cfg *config.Config, st *store.Store,
 	return nil
 }
 
-// clock returns the clock the gateway reports to its controller.
-// NETACCESS_CLOCK_OFFSET (a Go duration, e.g. -8760h) shifts it, for tests of
-// a gateway whose clock is wrong: libfaketime cannot change the clock of a
-// static Go program, and changing the system clock would change it for the
-// whole machine.
+// clock returns the clock of the gateway's sessions, which it reports to its
+// controller. NETACCESS_CLOCK_OFFSET (a Go duration, e.g. -8760h) shifts it,
+// for tests of a gateway whose clock is wrong: libfaketime cannot change the
+// clock of a static Go program, and changing the system clock would change it
+// for the whole machine.
 func clock() (func() time.Time, error) {
 	v := os.Getenv("NETACCESS_CLOCK_OFFSET")
 	if v == "" {
@@ -190,7 +193,7 @@ func clock() (func() time.Time, error) {
 	if err != nil {
 		return nil, fmt.Errorf("NETACCESS_CLOCK_OFFSET: %w", err)
 	}
-	log.Printf("controller: clock shifted by %v (NETACCESS_CLOCK_OFFSET)", offset)
+	log.Printf("clock shifted by %v (NETACCESS_CLOCK_OFFSET)", offset)
 	return func() time.Time { return time.Now().Add(offset) }, nil
 }
 

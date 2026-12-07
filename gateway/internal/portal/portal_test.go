@@ -17,6 +17,8 @@ import (
 
 type fakeSessions struct {
 	code     string // the only valid code
+	usage    bool   // its time mode is usage
+	refusal  error  // why the ticket cannot open a session again, once paused
 	revoked  bool   // the gateway was revoked
 	err      error  // the ticket's refusal
 	loggedIn map[netip.Addr]bool
@@ -37,7 +39,24 @@ func (f *fakeSessions) Login(code string, ip netip.Addr, mac net.HardwareAddr) e
 }
 
 func (f *fakeSessions) Status(ip netip.Addr) (session.Status, bool) {
-	return session.Status{ExpiresAt: time.Now().Add(time.Hour)}, f.loggedIn[ip]
+	return session.Status{Left: time.Hour, Pausable: f.usage}, f.loggedIn[ip]
+}
+
+var validUntil = time.Date(2027, 3, 5, 14, 3, 0, 0, time.UTC)
+
+func (f *fakeSessions) Pause(ip netip.Addr) (session.Paused, error) {
+	if !f.usage || !f.loggedIn[ip] {
+		return session.Paused{}, session.ErrNotPausable
+	}
+	delete(f.loggedIn, ip)
+	return session.Paused{Code: f.code, Left: 37*time.Minute - 30*time.Second, ValidUntil: validUntil, Refusal: f.refusal}, nil
+}
+
+func (f *fakeSessions) Resumable(code string) (session.Paused, bool) {
+	if !f.usage || code != f.code || f.refusal != nil {
+		return session.Paused{}, false
+	}
+	return session.Paused{Code: f.code, Left: 37*time.Minute - 30*time.Second, ValidUntil: validUntil}, true
 }
 
 func newServer() *Server {
@@ -46,11 +65,14 @@ func newServer() *Server {
 	return New(netip.MustParseAddr("10.10.0.1"), sessions, lookupMAC)
 }
 
-func do(s *Server, method, target, body string) *httptest.ResponseRecorder {
+func do(s *Server, method, target, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, target, strings.NewReader(body))
 	r.RemoteAddr = "10.10.0.100:40000"
 	if body != "" {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for _, c := range cookies {
+		r.AddCookie(c)
 	}
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
@@ -170,5 +192,85 @@ func TestLoginRateLimitParallel(t *testing.T) {
 	wg.Wait()
 	if n := sessions.calls.Load(); n > maxFailures {
 		t.Fatalf("%d of 50 parallel wrong codes were checked, want at most %d", n, maxFailures)
+	}
+}
+
+// In usage mode, the page has a Pause button. Pause keeps the code in a
+// cookie, and the page then shows the time left and a Continue button above
+// the code form (section 4.6).
+func TestPause(t *testing.T) {
+	s := newServer()
+	s.sessions.(*fakeSessions).usage = true
+	do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"ABCD2345"}}.Encode())
+	if w := do(s, http.MethodGet, "http://10.10.0.1/", ""); !strings.Contains(w.Body.String(), `action="/pause"`) {
+		t.Fatalf("page in usage mode has no Pause button:\n%s", w.Body)
+	}
+	w := do(s, http.MethodPost, "http://10.10.0.1/pause", "")
+	cookies := w.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("Pause set cookies %v, want one", cookies)
+	}
+	c := cookies[0]
+	if c.Name != "code" || c.Value != "ABCD2345" || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || !c.Expires.Equal(validUntil) {
+		t.Fatalf("cookie %+v, want the code, HttpOnly, SameSite=Lax, until valid_until", c)
+	}
+	page := w.Body.String()
+	for _, want := range []string{"Tan ki rete: <b>37 minit</b>. Antre kòd ou ankò pou w kontinye.", `action="/continue"`, `action="/login"`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("page after Pause lacks %q:\n%s", want, page)
+		}
+	}
+	// With the cookie, the page shows the same; without it, only the form.
+	if w := do(s, http.MethodGet, "http://10.10.0.1/", "", c); !strings.Contains(w.Body.String(), `action="/continue"`) {
+		t.Fatalf("page with the cookie has no Continue button:\n%s", w.Body)
+	}
+	if w := do(s, http.MethodGet, "http://10.10.0.1/", ""); strings.Contains(w.Body.String(), `action="/continue"`) {
+		t.Fatalf("page without the cookie has a Continue button:\n%s", w.Body)
+	}
+	if w := do(s, http.MethodGet, "http://10.10.0.1/", "", &http.Cookie{Name: "code", Value: "WRONG234"}); strings.Contains(w.Body.String(), `action="/continue"`) {
+		t.Fatalf("page with the cookie of another ticket has a Continue button:\n%s", w.Body)
+	}
+
+	// Continue logs in with the cookie's code.
+	if w := do(s, http.MethodPost, "http://10.10.0.1/continue", "", c); w.Code != http.StatusSeeOther {
+		t.Fatalf("Continue with the cookie: %d, want 303", w.Code)
+	}
+	if !s.sessions.(*fakeSessions).loggedIn[netip.MustParseAddr("10.10.0.100")] {
+		t.Fatal("Continue did not log in")
+	}
+	do(s, http.MethodPost, "http://10.10.0.1/pause", "")
+	if w := do(s, http.MethodPost, "http://10.10.0.1/continue", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `action="/login"`) {
+		t.Fatalf("Continue without the cookie: %d, want the code form:\n%s", w.Code, w.Body)
+	}
+	if w := do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"ABCD2345"}}.Encode()); w.Code != http.StatusSeeOther {
+		t.Fatalf("login after Pause: %d, want 303", w.Code)
+	}
+}
+
+// In continuous mode, there is no Pause button, and Pause does nothing.
+func TestNoPauseInContinuousMode(t *testing.T) {
+	s := newServer()
+	do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"ABCD2345"}}.Encode())
+	if w := do(s, http.MethodGet, "http://10.10.0.1/", ""); strings.Contains(w.Body.String(), "/pause") {
+		t.Fatalf("page in continuous mode has a Pause button:\n%s", w.Body)
+	}
+	w := do(s, http.MethodPost, "http://10.10.0.1/pause", "")
+	if len(w.Result().Cookies()) != 0 || !strings.Contains(w.Body.String(), "Ou konekte") {
+		t.Fatalf("Pause in continuous mode: cookies %v, page:\n%s", w.Result().Cookies(), w.Body)
+	}
+}
+
+// Past its valid_until, a paused ticket cannot open a session again: the
+// page says so, with neither a cookie nor a Continue button.
+func TestPausePastValidUntil(t *testing.T) {
+	s := newServer()
+	f := s.sessions.(*fakeSessions)
+	f.usage, f.refusal = true, session.ErrTicketNotValid
+	do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"ABCD2345"}}.Encode())
+	w := do(s, http.MethodPost, "http://10.10.0.1/pause", "")
+	page := w.Body.String()
+	if len(w.Result().Cookies()) != 0 || !strings.Contains(page, "Tikè sa a pa valid ankò.") || strings.Contains(page, "/continue") ||
+		!strings.Contains(page, `action="/login"`) {
+		t.Fatalf("Pause past valid_until: cookies %v, page:\n%s", w.Result().Cookies(), page)
 	}
 }

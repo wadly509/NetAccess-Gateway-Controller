@@ -51,8 +51,9 @@ func (s *Store) ApplySessionReport(ctx context.Context, gatewayID string, r prot
 	defer tx.Rollback(ctx)
 	var a Applied
 	var siteID string
-	err = tx.QueryRow(ctx, `SELECT site_id::text, last_event_seq FROM gateways WHERE id = $1::uuid FOR UPDATE`,
-		gatewayID).Scan(&siteID, &a.LastEventSeq)
+	var skewMS int64
+	err = tx.QueryRow(ctx, `SELECT site_id::text, last_event_seq, coalesce(clock_skew_ms, 0) FROM gateways WHERE id = $1::uuid FOR UPDATE`,
+		gatewayID).Scan(&siteID, &a.LastEventSeq, &skewMS)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Applied{}, ErrNotFound
 	}
@@ -62,7 +63,7 @@ func (s *Store) ApplySessionReport(ctx context.Context, gatewayID string, r prot
 	if r.Seq <= a.LastEventSeq {
 		return a, nil
 	}
-	shared, err := applySession(ctx, tx, gatewayID, siteID, r, now)
+	shared, err := applySession(ctx, tx, gatewayID, siteID, skewMS, r, now)
 	if err != nil {
 		return Applied{}, err
 	}
@@ -80,7 +81,11 @@ func (s *Store) ApplySessionReport(ctx context.Context, gatewayID string, r prot
 // since its previous report. An event the controller cannot apply (a ticket
 // of another site, a malformed field) is logged and skipped: refusing it
 // would stop the gateway's outbox for good.
-func applySession(ctx context.Context, tx pgx.Tx, gatewayID, siteID string, r protocol.SessionReport, now time.Time) (bool, error) {
+//
+// The first report of a session may start its ticket's time: at the
+// session's start by the controller's clock (activation), with skewMS, the
+// gateway's last clock skew. The session keeps the gateway's own started_at.
+func applySession(ctx context.Context, tx pgx.Tx, gatewayID, siteID string, skewMS int64, r protocol.SessionReport, now time.Time) (bool, error) {
 	sess := r.Session
 	skip := func(why string) (bool, error) {
 		log.Printf("store: gateway %s: event %d skipped: %s", gatewayID, r.Seq, why)
@@ -94,7 +99,9 @@ func applySession(ctx context.Context, tx pgx.Tx, gatewayID, siteID string, r pr
 		return skip("malformed session")
 	}
 	var ticketID string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM tickets WHERE code = $1 AND site_id = $2::uuid`, sess.TicketCode, siteID).Scan(&ticketID)
+	var created time.Time
+	err = tx.QueryRow(ctx, `SELECT id::text, created_at FROM tickets WHERE code = $1 AND site_id = $2::uuid`,
+		sess.TicketCode, siteID).Scan(&ticketID, &created)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return skip("ticket " + sess.TicketCode + " is not one of the site's")
 	}
@@ -103,10 +110,13 @@ func applySession(ctx context.Context, tx pgx.Tx, gatewayID, siteID string, r pr
 	}
 	var prev totals
 	var owner string
+	var started *time.Time
 	err = tx.QueryRow(ctx, `SELECT gateway_id::text, seconds, bytes_up, bytes_down FROM sessions WHERE id = $1::uuid FOR UPDATE`,
 		sess.ID).Scan(&owner, &prev.seconds, &prev.up, &prev.down)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
+		at := activation(sess.StartedAt, skewMS, created, now)
+		started = &at
 	case err != nil:
 		return false, err
 	case owner != gatewayID:
@@ -129,7 +139,24 @@ func applySession(ctx context.Context, tx pgx.Tx, gatewayID, siteID string, r pr
 		return false, err
 	}
 	used := totals{sess.Seconds, sess.BytesUp, sess.BytesDown}.since(prev)
-	return countUse(ctx, tx, gatewayID, siteID, ticketID, &sess.StartedAt, used, now)
+	return countUse(ctx, tx, gatewayID, siteID, ticketID, started, used, now)
+}
+
+// activation returns when a session started by the controller's clock: the
+// gateway's clock corrected by its skew (gateway minus controller), within
+// [created, received]. A gateway whose clock is behind, such as a Raspberry
+// Pi without RTC, would otherwise give its ticket an activated_at in the
+// past, and every gateway of the site would see a continuous ticket expired
+// (section 4.5).
+func activation(started time.Time, skewMS int64, created, received time.Time) time.Time {
+	at := started.Add(-time.Duration(skewMS) * time.Millisecond)
+	if at.Before(created) {
+		return created
+	}
+	if at.After(received) {
+		return received
+	}
+	return at
 }
 
 // ApplyUsageReport adds what the gateway's active sessions used since their
