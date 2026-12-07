@@ -1,0 +1,90 @@
+{{define "layout"}}<!doctype html>
+<html lang="ht">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
+<title>{{.Title}} | NetAccess</title>
+<link rel="stylesheet" href="{{static "style.css"}}">
+<script src="{{static "htmx.min.js"}}" defer></script>
+<script src="{{static "app.js"}}" defer></script>
+</head>
+<body>
+{{- if .User.ID}}
+<header class="top">
+  <a class="brand" href="/sites">NetAccess</a>
+  <nav>
+    <a href="/sites"{{if eq .Nav "sites"}} aria-current="page"{{end}}>Sit</a>
+    <a href="/plans"{{if eq .Nav "plans"}} aria-current="page"{{end}}>Plan</a>
+    <a href="/tickets"{{if eq .Nav "tickets"}} aria-current="page"{{end}}>Tikè</a>
+  </nav>
+  <form class="who" method="post" action="/logout">
+    {{template "csrf" .}}
+    <span>{{.User.Email}} <span class="role">({{role .User.Role}})</span></span>
+    <button>Dekonekte</button>
+  </form>
+</header>
+{{- end}}
+<main>
+{{template "content" .}}
+</main>
+</body>
+</html>
+{{end}}
+
+{{define "csrf"}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
+
+{{/* The fields of a plan, for creating and editing one. Its data is a planForm. */}}
+{{define "planfields"}}
+<div class="fields">
+  <label>Non plan an
+    <input name="name" required maxlength="100" value="{{.Name}}" placeholder="Pa egzanp: 1 è">
+  </label>
+  <label>Pri (HTG)
+    <input name="price_htg" type="number" min="0" inputmode="numeric" required value="{{.PriceHTG}}">
+  </label>
+</div>
+<label>Kijan tan an konte
+  <select name="time_mode">
+    <option value="continuous"{{if eq .TimeMode "continuous"}} selected{{end}}>Kontini: tan an kouri depi premye login</option>
+    <option value="usage"{{if eq .TimeMode "usage"}} selected{{end}}>Itilizasyon: tan an konte sèlman lè kliyan an konekte</option>
+  </select>
+</label>
+<label>Dire
+  <span class="pair">
+    <input name="duration" type="number" min="1" inputmode="numeric" required value="{{.Duration}}" aria-label="Dire">
+    <select name="unit" aria-label="Inite">
+      <option value="min"{{if eq .Unit "min"}} selected{{end}}>minit</option>
+      <option value="h"{{if eq .Unit "h"}} selected{{end}}>è</option>
+      <option value="d"{{if eq .Unit "d"}} selected{{end}}>jou</option>
+    </select>
+  </span>
+</label>
+<div class="fields">
+  <label>Done (MB)
+    <input name="data_mb" type="number" min="0" inputmode="numeric" value="{{.DataMB}}">
+    <small>0 = san limit</small>
+  </label>
+  <label>Vitès desann (kbps)
+    <input name="down_kbps" type="number" min="0" inputmode="numeric" value="{{.DownKbps}}">
+    <small>1 Mbps = 1000 kbps. 0 = san limit</small>
+  </label>
+  <label>Vitès monte (kbps)
+    <input name="up_kbps" type="number" min="0" inputmode="numeric" value="{{.UpKbps}}">
+    <small>0 = san limit</small>
+  </label>
+</div>
+<fieldset class="usage-only">
+  <legend>Mòd itilizasyon</legend>
+  <div class="fields">
+    <label>Kanpe otomatik apre (minit)
+      <input name="idle_pause_minutes" type="number" min="0" inputmode="numeric" value="{{.IdlePause}}">
+      <small>Si kliyan an pa sèvi ak entènèt pandan tan sa a, tan an sispann konte. 0 = jamè</small>
+    </label>
+    <label>Trafik minimòm (KB pa minit)
+      <input name="idle_threshold_kb_per_min" type="number" min="0" inputmode="numeric" value="{{.IdleThreshold}}">
+      <small>Yon minit ki gen mwens trafik konte kòm yon minit san aktivite</small>
+    </label>
+  </div>
+</fieldset>
+{{end}}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,8 +88,7 @@ func (s *Server) addGateway(w http.ResponseWriter, r *http.Request, user store.U
 	if !ok {
 		return
 	}
-	code := protocol.NewCode(8)
-	g, err := s.store.AddGateway(r.Context(), user, siteID, name, auth.HashToken(code), s.now().Add(adoptionTTL))
+	g, shown, command, err := s.newGateway(r.Context(), user, siteID, name)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "no such site")
 		return
@@ -97,17 +97,29 @@ func (s *Server) addGateway(w http.ResponseWriter, r *http.Request, user store.U
 		s.internalError(w, "add gateway", err)
 		return
 	}
-	shown := code[:4] + "-" + code[4:]
-	command := fmt.Sprintf("sudo netaccess-gateway adopt -controller %s -code %s", s.ctrl.URL, shown)
-	if s.ctrl.Pin != "" {
-		command += " -pin " + s.ctrl.Pin
-	}
 	writeJSON(w, http.StatusCreated, struct {
 		gatewayResponse
 		AdoptionCode string `json:"adoption_code"`
 		Pin          string `json:"pin,omitempty"`
 		AdoptCommand string `json:"adopt_command"`
 	}{s.gatewayJSON(g), shown, s.ctrl.Pin, command})
+}
+
+// newGateway adds a pending gateway to a site of the user's organization. It
+// returns the gateway, its adoption code as shown, and the command that
+// adopts the controller with it. The API and the dashboard add gateways with it.
+func (s *Server) newGateway(ctx context.Context, user store.User, siteID, name string) (g store.Gateway, code, command string, err error) {
+	code = protocol.NewCode(8)
+	g, err = s.store.AddGateway(ctx, user, siteID, name, auth.HashToken(code), s.now().Add(adoptionTTL))
+	if err != nil {
+		return store.Gateway{}, "", "", err
+	}
+	code = code[:4] + "-" + code[4:]
+	command = fmt.Sprintf("sudo netaccess-gateway adopt -controller %s -code %s", s.ctrl.URL, code)
+	if s.ctrl.Pin != "" {
+		command += " -pin " + s.ctrl.Pin
+	}
+	return g, code, command, nil
 }
 
 func (s *Server) gateway(w http.ResponseWriter, r *http.Request, user store.User) {

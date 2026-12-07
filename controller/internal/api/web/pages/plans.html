@@ -1,0 +1,27 @@
+{{define "content"}}
+<h1>Plan yo</h1>
+{{with .Data.Plans}}
+<ul class="rows">
+  {{range .}}
+  <li>
+    <div class="grow">
+      <span class="row-title">{{.Name}}, {{htg .PriceHTG}}</span>
+      <span class="row-meta">{{duration .Minutes}} {{if eq .TimeMode "usage"}}itilizasyon{{else}}kontini{{end}}. Done: {{mb .DataMB}}. Vitès: {{kbps .DownKbps}} desann, {{kbps .UpKbps}} monte.</span>
+    </div>
+    {{if $.Admin}}<a class="btn btn-quiet" href="/plans/{{.ID}}">Modifye</a>{{end}}
+  </li>
+  {{end}}
+</ul>
+{{else}}
+<p class="empty">Poko gen plan. {{if .Admin}}Kreye premye plan an anba a.{{else}}Mande yon admin kreye yon plan.{{end}}</p>
+{{end}}
+{{if .Admin}}
+<form class="panel" method="post" action="/plans">
+  <h2>Nouvo plan</h2>
+  {{template "csrf" .}}
+  {{with .Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+  {{template "planfields" .Data.Form}}
+  <button class="btn">Kreye plan an</button>
+</form>
+{{end}}
+{{end}}

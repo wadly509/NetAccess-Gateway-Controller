@@ -153,8 +153,9 @@ func controllerURL(cfg *config.Config) string {
 	return "https://" + host
 }
 
-// deleteOldSessions applies the retention of sessions (decision K9) at start,
-// then every day, until ctx is done.
+// deleteOldSessions applies the retention of sessions (decision K9), and
+// deletes expired dashboard sessions, at start, then every day, until ctx is
+// done.
 func deleteOldSessions(ctx context.Context, st *store.Store) {
 	for {
 		n, err := st.DeleteOldSessions(ctx, time.Now())
@@ -163,6 +164,13 @@ func deleteOldSessions(ctx context.Context, st *store.Store) {
 			log.Printf("store: retention: %v", err)
 		case n > 0:
 			log.Printf("store: deleted %d sessions ended more than 90 days ago, of finished tickets", n)
+		}
+		n, err = st.DeleteExpiredUserSessions(ctx, time.Now())
+		switch {
+		case err != nil && ctx.Err() == nil:
+			log.Printf("store: dashboard sessions: %v", err)
+		case n > 0:
+			log.Printf("store: deleted %d expired dashboard sessions", n)
 		}
 		select {
 		case <-ctx.Done():

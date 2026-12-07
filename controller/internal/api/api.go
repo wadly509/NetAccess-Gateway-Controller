@@ -34,6 +34,13 @@ type Store interface {
 	Ticket(ctx context.Context, organizationID, code string) (store.Ticket, error)
 	RevokeTicket(ctx context.Context, user store.User, code string, now time.Time) (store.Ticket, error)
 	TicketSessions(ctx context.Context, organizationID, code string) ([]store.Session, error)
+	// For the dashboard.
+	EndUserSession(ctx context.Context, tokenHash []byte) error
+	Sites(ctx context.Context, organizationID string) ([]store.SiteInfo, error)
+	Site(ctx context.Context, organizationID, id string) (store.SiteInfo, error)
+	SiteGateways(ctx context.Context, organizationID, siteID string) ([]store.Gateway, error)
+	SiteBatches(ctx context.Context, organizationID, siteID string, limit int) ([]store.BatchInfo, error)
+	PrintBatchOf(ctx context.Context, user store.User, id string, now time.Time) (store.PrintBatch, error)
 }
 
 // Hub serves the gateways' WebSocket. *hub.Hub implements it.
@@ -84,6 +91,7 @@ func New(st Store, h Hub, ctrl Controller) *Server {
 	s.adoptions = newLimiter(func() time.Time { return s.now() })
 	s.mux.HandleFunc("GET /healthz", s.healthz)
 	s.mux.HandleFunc("POST /v1/login", s.login)
+	s.mux.HandleFunc("POST /v1/logout", s.logout)
 	s.mux.HandleFunc("GET /v1/me", s.withUser(s.me, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/sites", s.withUser(s.createSite, "owner", "admin"))
 	s.mux.HandleFunc("POST /v1/sites/{id}/gateways", s.withUser(s.addGateway, "owner", "admin"))
@@ -98,6 +106,7 @@ func New(st Store, h Hub, ctrl Controller) *Server {
 	s.mux.HandleFunc("GET /v1/tickets/{code}/sessions", s.withUser(s.ticketSessions, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/adopt", s.adopt)
 	s.mux.Handle("GET /v1/gateway/ws", h)
+	s.routeDashboard()
 	return s
 }
 
@@ -128,36 +137,53 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "body must be JSON with email and password")
 		return
 	}
+	user, err := s.logIn(w, r, ip, req.Email, req.Password)
+	switch {
+	case errors.Is(err, errTooManyLogins):
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, errWrongPassword):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	case err != nil:
+		s.internalError(w, "login", err)
+	default:
+		writeJSON(w, http.StatusOK, userJSON(user))
+	}
+}
+
+var (
+	errTooManyLogins = errors.New("too many failed logins, wait a minute")
+	errWrongPassword = errors.New("wrong email or password")
+)
+
+// logIn checks a login from ip, within its limit of failed logins, and if it
+// is right starts a dashboard session and sets its cookie. It returns
+// errTooManyLogins, errWrongPassword or another error. The API and the
+// dashboard log in with it.
+func (s *Server) logIn(w http.ResponseWriter, r *http.Request, ip netip.Addr, email, password string) (store.User, error) {
 	attempt, ok := s.logins.countAttempt(ip)
 	if !ok {
-		w.Header().Set("Retry-After", "60")
-		writeError(w, http.StatusTooManyRequests, "too many failed logins, wait a minute")
-		return
+		return store.User{}, errTooManyLogins
 	}
-	user, err := s.store.UserByEmail(r.Context(), req.Email)
+	user, err := s.store.UserByEmail(r.Context(), email)
 	if errors.Is(err, store.ErrNotFound) {
-		auth.CheckPassword(dummyHash, req.Password)
-		writeError(w, http.StatusUnauthorized, "wrong email or password")
-		return
+		auth.CheckPassword(dummyHash, password)
+		return store.User{}, errWrongPassword
 	}
 	if err != nil {
-		s.internalError(w, "login", err)
-		return
+		return store.User{}, err
 	}
-	ok, err = auth.CheckPassword(user.PasswordHash, req.Password)
+	ok, err = auth.CheckPassword(user.PasswordHash, password)
 	if err != nil {
-		s.internalError(w, "login", err)
-		return
+		return store.User{}, err
 	}
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "wrong email or password")
-		return
+		return store.User{}, errWrongPassword
 	}
 	value := auth.NewToken()
 	expires := s.now().Add(sessionTTL)
 	if err := s.store.StartUserSession(r.Context(), user.ID, auth.HashToken(value), expires, ip.String()); err != nil {
-		s.internalError(w, "login", err)
-		return
+		return store.User{}, err
 	}
 	s.logins.forgetAttempt(ip, attempt)
 	http.SetCookie(w, &http.Cookie{
@@ -170,7 +196,27 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	writeJSON(w, http.StatusOK, userJSON(user))
+	return user, nil
+}
+
+// logout ends the session of the cookie, if any, and clears the cookie.
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if err := s.endSession(w, r); err != nil {
+		s.internalError(w, "logout", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// endSession deletes the session of r's cookie, if any, and clears the cookie.
+func (s *Server) endSession(w http.ResponseWriter, r *http.Request) error {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		if err := s.store.EndUserSession(r.Context(), auth.HashToken(c.Value)); err != nil {
+			return err
+		}
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	return nil
 }
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request, user store.User) {
@@ -180,12 +226,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, user store.User) {
 // withUser serves h to logged-in users with one of the given roles.
 func (s *Server) withUser(h func(http.ResponseWriter, *http.Request, store.User), roles ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(sessionCookie)
-		if err != nil {
-			writeError(w, http.StatusUnauthorized, "not logged in")
-			return
-		}
-		user, err := s.store.SessionUser(r.Context(), auth.HashToken(c.Value), s.now())
+		user, _, err := s.sessionUser(r)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusUnauthorized, "not logged in")
 			return
@@ -200,6 +241,17 @@ func (s *Server) withUser(h func(http.ResponseWriter, *http.Request, store.User)
 		}
 		h(w, r, user)
 	}
+}
+
+// sessionUser returns the user logged in with r's cookie, and the cookie's
+// value, or store.ErrNotFound.
+func (s *Server) sessionUser(r *http.Request) (store.User, string, error) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return store.User{}, "", store.ErrNotFound
+	}
+	user, err := s.store.SessionUser(r.Context(), auth.HashToken(c.Value), s.now())
+	return user, c.Value, err
 }
 
 // limiter allows each IP maxFailures failed attempts per failureWindow.

@@ -26,7 +26,9 @@ type fakeStore struct {
 	tickets  map[string]*store.Ticket // by code
 	// Sessions of each ticket, by code.
 	ticketSessions map[string][]store.Session
-	audit          []string // actions
+	batches        map[string]string    // plan ID, by batch ID
+	printed        map[string]time.Time // first print, by batch ID
+	audit          []string             // actions
 }
 
 type fakeGateway struct {
@@ -148,13 +150,14 @@ func (f *fakeStore) CreateBatch(_ context.Context, _ store.User, site, planID st
 	if !ok {
 		return store.Batch{}, store.ErrNoPlan
 	}
-	b := store.Batch{ID: "00000000-0000-7000-8000-200000000001", SiteID: site, PlanID: planID, Count: count, PriceHTG: p.PriceHTG, ValidUntil: validUntil}
+	b := store.Batch{ID: fmt.Sprintf("00000000-0000-7000-8000-2%011d", len(f.batches)+1), SiteID: site, PlanID: planID, Count: count, PriceHTG: p.PriceHTG, ValidUntil: validUntil}
 	for range count {
 		code := protocol.NewCode(8)
 		b.Codes = append(b.Codes, code)
 		f.tickets[code] = &store.Ticket{Code: code, SiteID: site, BatchID: b.ID, TimeMode: p.TimeMode, Minutes: p.Minutes,
 			PriceHTG: p.PriceHTG, ValidUntil: validUntil}
 	}
+	f.batches[b.ID] = planID
 	f.audit = append(f.audit, "ticket_batch.create")
 	return b, nil
 }
@@ -224,6 +227,8 @@ func newServerHub() (*Server, *fakeStore, *fakeHub) {
 		gateways: map[string]*fakeGateway{},
 		plans:    map[string]store.Plan{},
 		tickets:  map[string]*store.Ticket{},
+		batches:  map[string]string{},
+		printed:  map[string]time.Time{},
 	}
 	h := &fakeHub{Handler: http.NotFoundHandler(), online: map[string]bool{}}
 	return New(st, h, Controller{URL: "https://192.168.1.10", Pin: pin}), st, h
