@@ -1,0 +1,51 @@
+#!/bin/bash
+# netaccess-backup saves what a NetAccess machine needs to be restored
+# (docs/enstalasyon.md): the controller's database and its data_dir, which
+# holds the TLS key gateways pin; the gateway's gateway.db, which holds its
+# controller token and tickets; and /etc/netaccess. netaccess-backup.timer
+# runs it every day.
+#
+# Each backup is a directory of $NETACCESS_BACKUP_DIR (/var/backups/netaccess),
+# readable by root only. Backups older than $NETACCESS_BACKUP_KEEP_DAYS days
+# (14) are deleted.
+set -euo pipefail
+umask 077
+
+dest=${NETACCESS_BACKUP_DIR:-/var/backups/netaccess}
+keep_days=${NETACCESS_BACKUP_KEEP_DAYS:-14}
+etc=/etc/netaccess
+
+# config_value FILE KEY DEFAULT prints the string value of KEY in a config
+# file, or DEFAULT when it has none. The configs keep one key per line.
+config_value() {
+  local v
+  v=$(sed -nE 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "$1" | head -n 1)
+  echo "${v:-$3}"
+}
+
+name=$(date +%Y-%m-%dT%H%M%S)
+work=$dest/.partial-$name
+mkdir -p "$dest"
+chmod 700 "$dest"
+# A backup that failed leaves its .partial directory behind for a day.
+find "$dest" -mindepth 1 -maxdepth 1 -name '.partial-*' -mmin +1440 -exec rm -rf {} +
+mkdir "$work"
+cd /
+
+if [[ -f $etc/controller.json ]]; then
+  runuser -u postgres -- pg_dump --format=custom netaccess >"$work/netaccess.pgdump"
+  dir=$(config_value "$etc/controller.json" data_dir /var/lib/netaccess-controller)
+  tar -czf "$work/controller-data.tar.gz" "${dir#/}"
+fi
+if [[ -f $etc/gateway.json ]]; then
+  dir=$(config_value "$etc/gateway.json" data_dir /var/lib/netaccess)
+  # .backup copies a consistent state while the gateway writes to the database.
+  if [[ -f $dir/gateway.db ]]; then
+    sqlite3 "$dir/gateway.db" ".backup '$work/gateway.db'"
+  fi
+fi
+tar -czf "$work/etc-netaccess.tar.gz" "${etc#/}"
+
+mv "$work" "$dest/$name"
+find "$dest" -mindepth 1 -maxdepth 1 -name '20*' -type d -mtime +"$keep_days" -exec rm -rf {} +
+echo "backup: $dest/$name"

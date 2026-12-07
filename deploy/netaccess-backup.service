@@ -1,0 +1,9 @@
+[Unit]
+Description=NetAccess backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/netaccess-backup
+Nice=10
+IOSchedulingClass=idle

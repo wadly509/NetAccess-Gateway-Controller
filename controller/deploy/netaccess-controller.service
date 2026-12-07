@@ -1,0 +1,22 @@
+[Unit]
+Description=NetAccess Controller
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+User=netaccess-controller
+Group=netaccess-controller
+ExecStart=/usr/local/bin/netaccess-controller run -config /etc/netaccess/controller.json
+Restart=always
+RestartSec=3
+# Port 443 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target
