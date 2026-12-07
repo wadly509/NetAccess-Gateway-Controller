@@ -222,8 +222,10 @@ pass "stage 7 (7): at start the controller deleted the expired dashboard session
 re='src="(/static/htmx.min.js[?]v=[0-9a-f]+)"'
 page current GET /sites
 [[ $body =~ $re ]] || fail "the page loads no htmx"
-headers=$(docker exec "$ctrl" curl -sk -o /dev/null -D - -H 'Accept-Encoding: gzip' "https://localhost${BASH_REMATCH[1]}" | tr -d '\r')
-[[ $headers == *"Content-Encoding: gzip"* && $headers == *"immutable"* ]] || fail "htmx is not gzipped and cached: $headers"
+# HTTP/2 sends header names in lower case.
+headers=$(docker exec "$ctrl" curl -sk -o /dev/null -D - -H 'Accept-Encoding: gzip' "https://localhost${BASH_REMATCH[1]}" |
+  tr -d '\r' | tr 'A-Z' 'a-z')
+[[ $headers == *"content-encoding: gzip"* && $headers == *"immutable"* ]] || fail "htmx is not gzipped and cached: $headers"
 pass "htmx is in the binary, gzipped and cached for a year"
 
 echo "ALL PASSED"
