@@ -24,6 +24,8 @@ Pake mesaj yo (`../protocol`) pataje ak gateway la. `go.work` nan rasin repo a m
 
 ## Konfig
 
+Pou enstale kontwolè a sou Debian 13 (Postgres, systemd, backup), gade [docs/enstalasyon.md](../docs/enstalasyon.md). Script `install-controller.sh` la ekri fichye konfig la pou ou.
+
 `/etc/netaccess/controller.json`:
 
 ```json

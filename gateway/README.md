@@ -47,6 +47,8 @@ Konteynè a gen 3 network namespace: `upstream` (routè ISP a, `192.168.100.1`, 
 
 Pou konekte VM Gateway la ak VM Kliyan an sou yon rezo LAN prive, gade [docs/utm-lan.md](../docs/utm-lan.md).
 
+Pou yon enstalasyon pwodiksyon (script, systemd, backup), gade [docs/enstalasyon.md](../docs/enstalasyon.md).
+
 1. Pake yo (`dnsmasq-base` sèlman, pa `dnsmasq`, paske pake sa a lanse pwòp sèvis li ki pran pò 53):
    ```sh
    sudo apt install nftables iproute2 dnsmasq-base
