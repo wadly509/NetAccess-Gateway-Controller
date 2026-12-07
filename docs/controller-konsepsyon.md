@@ -1,6 +1,6 @@
 # NetAccess Controller: dokiman konsepsyon
 
-> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 ak 1 fèt (seksyon 7).
+> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0, 1 ak 2 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3).
 > **Baz:** Gateway MVP a (`gateway/`, commit `59c0e7f`).
 
 **Sa ki chanje nan vèsyon 2:**
@@ -72,7 +72,8 @@ Prensip yo:
 - Apre n echèk youn dèyè lòt, gateway la tann yon tan o aza ant 0 ak min(60 s, 2ⁿ s) ("full jitter").
 - n retounen a 0 lè yon koneksyon rete ouvè plis pase 60 s.
 - Tan o aza a anpeche tout gateway yo rekonekte an menm tan lè kontwolè a rekòmanse.
-- Si kontwolè a reponn `401` (token anile oswa enkonu), gateway la pase an eta "anile" (2.3). Li efase token li, kidonk li sispann eseye: fòk li adopte ankò.
+- Si kontwolè a reponn `401` (li pa konnen token an), gateway la pase an eta `token_rejected` (2.3): li kenbe token an ak tikè li yo, li kontinye aksepte login, li ekri yon avètisman nan log la, epi l eseye konekte ankò **chak èdtan**. Yon `401` pa anile gateway la.
+- Se sèlman kòd fèmen `4001`, oswa `error {code: "revoked"}` sou yon koneksyon otantifye, ki fè gateway la pase an eta "anile" (2.3).
 
 ### 1.3 Detekte yon koneksyon mouri
 
@@ -189,7 +190,7 @@ Nan cloud: `"tls": "acme"`, `"hosts": ["ctrl.example.com"]`, ak `"acme_email"`.
 |---|---|---|---|
 | Konpleksite | Yon header | CA prive, CSR, renouvèlman | 2 mesaj anplis nan koneksyon an |
 | Dèyè yon proxy TLS | Mache | Proxy a dwe pase sètifika a | Mache |
-| Anile | Efase hash la nan Postgres | Fòk nou tcheke baz done a kanmenm (CRL twò lou) | Efase kle piblik la |
+| Anile | `status = 'revoked'` nan Postgres | Fòk nou tcheke baz done a kanmenm (CRL twò lou) | Make kle piblik la anile |
 | Yon moun vòlè disk gateway la | Li gen token an | Li gen kle a | Li gen kle a |
 | Yon moun vòlè baz done kontwolè a | Hash sèlman, pa itil | Sètifika piblik, pa itil | Kle piblik, pa itil |
 | Ekspirasyon | Non (nou ka ajoute rotasyon pita) | Wi, fòk nou renouvle l | Non |
@@ -200,17 +201,26 @@ Ak yon TLS kòrèk, twa opsyon yo bay menm pwoteksyon kont menas nou konnen yo, 
 
 Nan dashboard la, admin nan ale nan Gateway → **Anile**. Kontwolè a:
 
-1. mete `status = 'revoked'` ak `revoked_at`, epi l efase `token_hash`;
+1. mete `status = 'revoked'` ak `revoked_at`. Li **kenbe** `token_hash`, pou l ka rekonèt gateway la lè l rekonekte;
 2. si gateway la konekte, voye `error {code: "revoked"}` epi fèmen koneksyon an ak kòd `4001`;
-3. si gateway la offline, l ap jwenn `401` nan pwochen tantativ koneksyon an;
+3. si gateway la offline, kontwolè a aksepte token li nan pwochen tantativ koneksyon an, voye l menm `error` la epi fèmen koneksyon an ak kòd `4001`;
 4. ekri aksyon an nan `audit_log`.
 
-Lè gateway la aprann li anile (kòd 4001 oswa 401):
+Lè gateway la aprann li anile (kòd `4001`, oswa `error {code: "revoked"}` sou yon koneksyon otantifye):
 
 - li efase idantite l (token an);
 - li efase tikè kontwolè a te voye yo e ki **poko aktive**;
 - li kite sesyon aktif yo fini, paske kliyan yo te peye;
-- li refize tout nouvo login, menm yon tikè "itilizasyon" ki an pòz, e portal la montre "Gateway sa a pa aktive."
+- li refize tout nouvo login, menm yon tikè "itilizasyon" ki an pòz, e portal la montre "Gateway sa a pa aktive.";
+- li refize tou `tickets create` lokal: se yon nouvo adopsyon sèlman ki ka retabli l.
+
+**Yon `401` pa anile.** Kontwolè a reponn `401` lè l pa konnen token an, pa egzanp apre yo retabli baz done l ak yon backup ki pi vye pase adopsyon an. Si `401` te anile gateway la, yon move backup ta fèmen tout rezo yo. Kidonk gateway la pase an eta `token_rejected`:
+
+- li kenbe token an ak tikè li genyen, e li kontinye aksepte login ak tikè sa yo;
+- li ekri yon avètisman nan log la, epi l eseye konekte ankò chak èdtan;
+- si li rekonekte (pa egzanp, apre yo retabli liy gateway la), li retounen nòmal.
+
+Se poutèt sa kontwolè a kenbe `token_hash` apre anile: pou l voye `4001` olye de `401`, fòk li rekonèt token an.
 
 **Limit:** yon gateway yo vòlè e ki pa janm konekte ankò p ap janm konnen li anile. Li ka kontinye aksepte tikè li te deja genyen jiska `valid_until` yo (4.7).
 
@@ -333,9 +343,11 @@ Kontwolè a sere dènye `heartbeat` la pou dashboard la. Li pa kenbe istwa heart
   "block_tethering": true,
   "plans": [
     {"id": "0193a5c2-0000-7000-8000-000000000001", "name": "1 è", "time_mode": "continuous",
-     "minutes": 60, "idle_pause_minutes": 0, "data_mb": 0, "down_kbps": 2048, "up_kbps": 512, "price_htg": 25},
+     "minutes": 60, "idle_pause_minutes": 0, "idle_threshold_kb_per_min": 20,
+     "data_mb": 0, "down_kbps": 2048, "up_kbps": 512, "price_htg": 25},
     {"id": "0193a5c2-0000-7000-8000-000000000002", "name": "3 è itilizasyon", "time_mode": "usage",
-     "minutes": 180, "idle_pause_minutes": 5, "data_mb": 0, "down_kbps": 2048, "up_kbps": 512, "price_htg": 60}
+     "minutes": 180, "idle_pause_minutes": 5, "idle_threshold_kb_per_min": 20,
+     "data_mb": 0, "down_kbps": 2048, "up_kbps": 512, "price_htg": 60}
   ]
 }}
 ```
@@ -370,7 +382,8 @@ Kontwolè a sere dènye `heartbeat` la pou dashboard la. Li pa kenbe istwa heart
   "more": true,
   "tickets": [
     {"code": "KLTCSWDC", "time_mode": "usage", "minutes": 180, "idle_pause_minutes": 5,
-     "data_mb": 0, "down_kbps": 2048, "up_kbps": 512, "valid_until": "2027-03-05T14:00:00Z",
+     "idle_threshold_kb_per_min": 20, "data_mb": 0, "down_kbps": 2048, "up_kbps": 512,
+     "valid_until": "2027-03-05T14:00:00Z",
      "revoked": false, "activated_at": null,
      "bytes_elsewhere": 0, "seconds_elsewhere": 0, "replaced_at": null}
   ]
@@ -381,7 +394,7 @@ Kontwolè a sere dènye `heartbeat` la pou dashboard la. Li pa kenbe istwa heart
 |---|---|
 | `from_rev`, `to_rev` | Tikè ki gen `from_rev` < `rev` ≤ `to_rev` |
 | `more` | Gen yon lòt paj apre sa a (maksimòm 1000 tikè pa mesaj) |
-| `code`, `time_mode`, `minutes`, `idle_pause_minutes`, `data_mb`, `down_kbps`, `up_kbps`, `valid_until` | Yo pa janm chanje apre kreyasyon tikè a |
+| `code`, `time_mode`, `minutes`, `idle_pause_minutes`, `idle_threshold_kb_per_min`, `data_mb`, `down_kbps`, `up_kbps`, `valid_until` | Yo pa janm chanje apre kreyasyon tikè a |
 | `revoked` | Tikè a anile (ranbousman, erè). Gateway la fini sesyon an epi l refize kòd la. |
 | `activated_at` | Premye login sou **nenpòt** gateway nan sit la |
 | `bytes_elsewhere` | Done tikè a itilize sou **lòt** gateway yo |
@@ -469,7 +482,7 @@ Kòd yo se `revoked`, `unknown_type`, `bad_message` ak `unsupported_protocol`.
 | Kòd | Sans | Sa gateway la fè |
 |---|---|---|
 | 1000, 1001 | Fèmen nòmal (kontwolè a ap rekòmanse) | Rekonekte ak backoff |
-| 4001 | Gateway la anile | Pase an eta "anile" (2.3) |
+| 4001 | Gateway la anile | Pase an eta "anile" (2.3). Yon `401` HTTP anvan WebSocket la ouvri pa anile: se eta `token_rejected` la (2.3). |
 | 4002 | Vèsyon pwotokòl la pa sipòte | Ekri l nan log, eseye chak è |
 | 4003 | Yon lòt koneksyon ak menm token an pran plas li | Rekonekte ak backoff. Si sa rive souvan, sa vle di de machin gen menm token (disk klone), e dashboard la montre yon alèt. |
 
@@ -618,9 +631,10 @@ Mòd kontini an se sa gateway la fè jodi a.
 **Amelyorasyon pou Etap 4 (b): limit trafik.**
 - Kanpe otomatik la pa tann 0 okte ankò. Yon minit konte kòm "san trafik" lè sesyon an fè mwens pase `plans.idle_threshold_kb_per_min` KB nan minit sa a (toude direksyon ansanm). Valè pa defo a se 20.
 - Sesyon an kanpe apre `idle_pause_minutes` minit konsa youn dèyè lòt. Konsa, yon telefòn nan pòch, ki voye sèlman ti trafik an awyè, kanpe tou.
-- **Chanjman pou Etap 4:**
-  - yon nouvo migrasyon ajoute `plans.idle_threshold_kb_per_min` (`integer NOT NULL DEFAULT 20`) epi l kopye l sou `tickets`;
-  - chan `idle_threshold_kb_per_min` la ajoute nan plan `config.push` yo ak nan tikè `tickets.sync` yo.
+- **Done yo deja la depi Etap 2:**
+  - migrasyon `0003` ajoute `plans.idle_threshold_kb_per_min` (`integer NOT NULL DEFAULT 20`) epi l kopye l sou `tickets`;
+  - chan `idle_threshold_kb_per_min` la nan tikè `tickets.sync` yo, e gateway la sere l. Li pral nan plan `config.push` yo nan Etap 5;
+  - se Etap 4 ki itilize l pou kanpe otomatik la.
 
 #### Plizyè gateway
 
@@ -638,6 +652,7 @@ Kontwolè a fè sòm `seconds` tout sesyon yo sou tout gateway yo, menm jan ak o
   | Itilizasyon | Pa gen nouvo sesyon (ni premye login, ni rekoneksyon apre Kanpe). Yon sesyon ki deja aktif kontinye jiska limit li. San règ sa a, yon tikè an pòz ta rete valid pou tout tan. |
 
 - Portal la montre "Tikè sa a pa valid ankò."
+- Tikè lokal yon gateway ki pa adopte (2.5) pa gen `valid_until`.
 - Règ sa a depann de lè gateway la, men sou yon peryòd 90 jou, yon diferans kèk minit oswa kèk èdtan pa gen enpòtans.
 - Sa limite valè tikè ki sou yon gateway yo vòlè, ak tikè papye ki pèdi.
 
@@ -654,13 +669,14 @@ Menm fonksyon an nan pake `protocol` la, kidonk gateway la ak kontwolè a dakò 
 
 **Sou gateway la:**
 
-- Gateway la note `finished_at` premye fwa li wè yon tikè fini.
-- Yon fwa pa jou (ak lè l demare), li efase tikè ki fini depi plis pase **30 jou**, ansanm ak sesyon fini yo. Rapò sesyon sa yo deja nan outbox la (outbox la gen pwòp kopi done yo) oswa nan kontwolè a.
+- Lè l demare, epi yon fwa pa jou, gateway la note `finished_at` sou chak tikè fini ki poko genyen l.
+- Menm lè a, li efase tikè ki fini depi plis pase **30 jou**, ansanm ak sesyon fini yo. Li pa janm efase yon tikè ki gen yon sesyon aktif. Rapò sesyon sa yo deja nan outbox la (outbox la gen pwòp kopi done yo) oswa nan kontwolè a.
 - Poukisa 30 jou? Pandan yon mwa, yon kliyan ki tounen ak yon ansyen kòd jwenn "Tikè sa a ekspire." olye "Kòd sa a pa bon." Sa ede sèvis kliyan.
 
 **Sou kontwolè a:**
 
 - Nan **premye senkronizasyon** yon gateway (`tickets_rev = 0` nan `hello`), kontwolè a voye sèlman tikè ki poko fini. Gateway la pa rate anyen, paske yon tikè fini pa ka chanje ankò.
+  - Filtè a aplike sou tikè ki gen yon `rev` ≤ `rev` sit la nan moman `hello` a. Yon tikè ki chanje apre `hello` a (pa egzanp, anile pandan premye senkronizasyon an) toujou rive.
 - Nan senkronizasyon ki vin apre yo, chanjman ki fè yon tikè fini (pa egzanp, yon anilasyon) toujou rive, pou gateway la ka aplike yo.
 - Kontwolè a kenbe tikè yo pou istwa lavant yo. Pou sesyon yo, gade 5 (retansyon).
 
@@ -668,7 +684,7 @@ Menm fonksyon an nan pake `protocol` la, kidonk gateway la ak kontwolè a dakò 
 
 | Tab | Nouvo kolòn | Pou kisa |
 |---|---|---|
-| `tickets` | `time_mode`, `idle_pause_minutes`, `valid_until` | Soti nan `tickets.sync` |
+| `tickets` | `time_mode`, `idle_pause_minutes`, `idle_threshold_kb_per_min`, `valid_until` | Soti nan `tickets.sync` |
 | `tickets` | `seconds_used` | Tan konte sou gateway sa a (4.6) |
 | `tickets` | `revoked`, `bytes_elsewhere`, `seconds_elsewhere`, `replaced_at` | Soti nan `tickets.sync` (4.4) |
 | `tickets` | `finished_at` | Netwayaj (4.8) |
@@ -676,6 +692,8 @@ Menm fonksyon an nan pake `protocol` la, kidonk gateway la ak kontwolè a dakò 
 | `controller` (nouvo) | `gateway_id`, `controller_url`, `token`, `pin`, `config_rev`, `tickets_rev`, `revoked_at` | Idantite (2.1). `revoked_at` kenbe eta "anile" a (2.3) apre yon rekòmansman. |
 | `config` (nouvo) | `rev`, `data` (JSON) | Dènye `config.push` |
 | `outbox` (nouvo) | | 3.5 |
+
+Gateway la aplike chanjman sa yo li menm lè l louvri baz done a (`PRAGMA user_version`), kidonk yon baz done MVP a kontinye mache.
 
 Mesaj portal nouvo yo: "Tikè sa a anile.", "Tikè sa a pa valid ankò.", "Gateway sa a pa aktive.", ak paj Kanpe a. Yo konte kòm echèk pou limit login nan, menm jan ak "Tikè sa a ekspire.".
 
@@ -719,7 +737,7 @@ CREATE TABLE gateways (
 	status              text NOT NULL CHECK (status IN ('pending', 'active', 'revoked')),
 	adoption_code_hash  bytea UNIQUE, -- SHA-256, while pending
 	adoption_expires_at timestamptz,
-	token_hash          bytea UNIQUE, -- SHA-256, while active
+	token_hash          bytea UNIQUE, -- SHA-256; kept after revoke, so the gateway gets 4001 and not 401 (2.3)
 	last_event_seq      bigint NOT NULL DEFAULT 0, -- last outbox event stored
 	config_rev          bigint NOT NULL DEFAULT 0, -- last config.ack with ok
 	tickets_rev         bigint NOT NULL DEFAULT 0, -- last tickets.ack
@@ -741,6 +759,7 @@ CREATE TABLE plans (
 	time_mode          text NOT NULL DEFAULT 'continuous' CHECK (time_mode IN ('continuous', 'usage')),
 	minutes            integer NOT NULL CHECK (minutes > 0),
 	idle_pause_minutes integer NOT NULL DEFAULT 5 CHECK (idle_pause_minutes >= 0), -- usage mode only; 0 means never
+	idle_threshold_kb_per_min integer NOT NULL DEFAULT 20 CHECK (idle_threshold_kb_per_min >= 0), -- 4.6; migration 0003
 	data_mb            integer NOT NULL DEFAULT 0, -- 0 means unlimited
 	down_kbps          integer NOT NULL DEFAULT 0, -- 0 means unlimited
 	up_kbps            integer NOT NULL DEFAULT 0, -- 0 means unlimited
@@ -769,6 +788,7 @@ CREATE TABLE tickets (
 	time_mode          text NOT NULL CHECK (time_mode IN ('continuous', 'usage')),
 	minutes            integer NOT NULL,
 	idle_pause_minutes integer NOT NULL,
+	idle_threshold_kb_per_min integer NOT NULL DEFAULT 20, -- migration 0003
 	data_mb            integer NOT NULL,
 	down_kbps          integer NOT NULL,
 	up_kbps            integer NOT NULL,
@@ -847,6 +867,8 @@ Nòt:
 - **Chan tikè yo se kach.** `activated_at`, `bytes_used` ak `seconds_used` sou `tickets` soti nan tab `sessions`. Kontwolè a mete yo ajou nan menm tranzaksyon ak rapò a.
 - **Pri.** `price_htg` kopye sou chak tikè. Si pri plan an chanje, tikè ki deja enprime yo kenbe pri yo te vann yo a.
 - **Pakèt yo.** `ticket_batches` di ki moun ki kreye chak pakèt, konbyen tikè li genyen, ak si li deja enprime. `printed_at` se premye fwa yon moun louvri paj enprime a. Chak enpresyon ekri tou nan `audit_log`.
+- **`rev` tikè yo.** Pou bay tikè yo `rev`, kontwolè a fè `UPDATE sites SET tickets_rev = tickets_rev + n ... RETURNING` nan menm tranzaksyon an. Sa bloke liy sit la jiska `COMMIT`, kidonk `rev` yo vizib nan lòd yo bay yo: yon gateway pa ka resevwa `rev` 12 anvan `rev` 11 commit.
+- **`hello` ak `tickets_rev`.** Si `tickets_rev` yon gateway pi gwo pase pa sit la (pa egzanp, apre yo retabli yon backup), kontwolè a monte `sites.tickets_rev` jiska valè sa a (`greatest`). Konsa, nouvo tikè yo jwenn yon `rev` gateway la poko wè.
 - **Plan yo chanje.** Lè yon plan chanje, `config_rev` tout sit òganizasyon an ogmante, paske plan yo nan `config.push`.
 - **Audit.** Chak aksyon yon `owner`, `admin` oswa `seller` ekri yon liy `audit_log` nan menm tranzaksyon ak aksyon an: yon aksyon pa ka fèt san trase.
   - Aksyon yo: `user.login`, `ticket_batch.create`, `ticket_batch.print`, `ticket.revoke`, `plan.create`, `plan.update`, `site.create`, `site.update`, `gateway.add`, `gateway.revoke`, `user.create`, `user.update`.
@@ -949,6 +971,7 @@ rezo Docker "netaccess-e2e"
   - limit tan sèvè HTTP a, ak maksimòm 4 verifikasyon argon2 an paralèl (6).
 - **Pake `protocol`:** `Pin` ak `ParsePin` (gateway la ak kontwolè a kalkile anprent lan menm jan), alfabè kòd yo, repons `error` pou yon mesaj ki pa valid.
 - Nan etap sa a, gateway la toujou kreye tikè lokal (pou tès login yo). Efase ak bloke tikè lokal yo vini nan etap 2.
+- **Revizyon (ak Etap 2):** yon `401` pa anile gateway la ankò. Gateway la pase an eta `token_rejected` (2.3), e kontwolè a kenbe `token_hash` apre anile pou l voye `4001` bay yon gateway ki te offline. Tès e2e yo kounye a itilize tikè kontwolè a olye tikè lokal.
 
 **Tès e2e, mòd lokal (anprent):**
 1. API a kreye yon sit ak yon gateway, epi l bay kòd la, anprent lan ak kòmand konplè a. Apre `adopt -pin`, gateway la "online" nan mwens pase 5 s, san okenn CA tès.
@@ -967,10 +990,10 @@ rezo Docker "netaccess-e2e"
 7. Apre kontwolè a rekòmanse, gateway la retounen online nan mwens pase 70 s.
 8. Lè `upstream` bloke kontwolè a:
    - gateway la vin "offline" nan mwens pase 100 s;
-   - kliyan an toujou ka konekte ak yon tikè lokal;
+   - kliyan an toujou ka konekte ak yon tikè li genyen deja;
    - lè `upstream` debloke kontwolè a, gateway la retounen online.
 9. Apre "Anile":
-   - koneksyon an fèmen ak kòd 4001, e rekoneksyon an jwenn 401;
+   - gateway la resevwa `error {code: "revoked"}` ak kòd 4001, epi l efase token li ak tikè ki poko aktive;
    - sesyon aktif la kontinye;
    - yon nouvo login jwenn "Gateway sa a pa aktive.", menm apre gateway la rekòmanse;
    - `audit_log` gen `gateway.revoke`.
@@ -978,14 +1001,22 @@ rezo Docker "netaccess-e2e"
     - gateway la rekòmanse ak `NETACCESS_CLOCK_OFFSET=-8760h` (7.1), epi l konekte ak anprent lan;
     - kontwolè a montre `clock_skew_ms` ≈ −1 ane;
     - WebSocket la rete louvri apre `ReadTimeout` 30 s sèvè a, ak yon heartbeat chak 30 s.
+11. **`401` pa anile** (ajoute nan revizyon an): liy gateway la efase nan Postgres (tankou yon backup ki pi vye pase adopsyon an), epi kontwolè a rekòmanse.
+    - gateway la jwenn `401`, li ekri avètisman an, li kenbe token li, epi l ap eseye ankò nan 1 è;
+    - yon kliyan toujou ka konekte ak yon tikè gateway la genyen;
+    - lè liy lan retounen, gateway la retounen online.
+12. **Anile pandan offline:** gateway la etenn, API a anile l, epi gateway la demare. Li resevwa `error {code: "revoked"}` ak kòd 4001 (pa yon `401`), epi l refize nouvo login.
 
-### Etap 2: Tikè (`tickets.sync`, plan, pakèt, netwayaj)
+### Etap 2: Tikè (`tickets.sync`, plan, pakèt, netwayaj) (fèt)
 
 - **Gateway:**
   - tikè ak `rev` ak tout chan 4.9 yo;
   - règ `valid_until` (4.7) ak netwayaj (4.8);
   - `adopt` efase tikè lokal yo, e `tickets create` lokal refize lè gateway la adopte (2.5).
 - **Kontwolè:** plan, pakèt tikè (`ticket_batches`, `price_htg`, `valid_until`), anile tikè, `tickets.sync` ak paj, filtè premye senkronizasyon an.
+  - API: `POST /v1/plans`, `GET /v1/plans`, `PATCH /v1/plans/{id}`, `POST /v1/sites/{id}/ticket-batches`, `GET /v1/tickets/{code}`, `POST /v1/tickets/{code}/revoke`;
+  - `audit_log`: `plan.create`, `plan.update`, `ticket_batch.create`, `ticket.revoke`.
+- **Limit jiska Etap 4:** gateway la poko konte `seconds_used`, kidonk yon tikè an mòd itilizasyon pa janm fini pa tan sou gateway la. Plan an mòd itilizasyon yo deja ka kreye, men se Etap 4 ki fè yo mache nèt.
 
 **Tès e2e:**
 1. Apre API a kreye yon plan ak yon pakèt 10 tikè, kliyan an konekte ak youn ladan yo (tape an miniskil), e li jwenn limit vitès plan an. `audit_log` gen `ticket_batch.create`.
@@ -996,7 +1027,7 @@ rezo Docker "netaccess-e2e"
    - sesyon an fini (`revoked`) nan mwens pase 15 s;
    - kliyan an tounen sou portal la, epi yon nouvo login jwenn "Tikè sa a anile.";
    - `audit_log` gen `ticket.revoke`.
-6. Pou yon pakèt ak `valid_until` = kounye a + 30 s, apre 40 s, login refize ak "Tikè sa a pa valid ankò.".
+6. Pou yon pakèt ak `valid_until` = kounye a + 30 s, apre 40 s, login refize ak "Tikè sa a pa valid ankò.". Yon nouvo gateway nan sit la pa resevwa tikè sa a, ni tikè anile a.
 7. `adopt` efase tikè lokal yo, e `tickets create` lokal refize.
 8. **Premye senkronizasyon:** yon sit gen 100 tikè, ladan yo 40 fini (anile, fin itilize). Yon nouvo gateway resevwa egzakteman 60.
 9. **Netwayaj:**
@@ -1153,7 +1184,7 @@ Konteynè a limite a `--memory=1g`, kòm yon Pi 4 1 GB.
 | # | Sijè | Desizyon | Kote |
 |---|---|---|---|
 | K1 | Idantite gateway | Token bearer 256 bit. Kontwolè a sere SHA-256 li. | 2.2 |
-| K2 | Gateway anile | Li efase token an ak tikè ki poko aktive, li kite sesyon aktif yo fini, li refize tout nouvo login. | 2.3 |
+| K2 | Gateway anile | Sèlman ak kòd `4001` oswa `error {code: "revoked"}` sou yon koneksyon otantifye: li efase token an ak tikè ki poko aktive, li kite sesyon aktif yo fini, li refize tout nouvo login. Yon `401` pa anile (eta `token_rejected`). | 2.3 |
 | K3 | Kote yon tikè valid | Sou tout gateway yon sit | 4.2 |
 | K4 | Konfli ant gateway | Dènye login genyen. Tan ak done adisyone sou tout gateway yo. | 4.4 |
 | K5 | Lè ak mòd tan | Chak plan chwazi **kontini** (tan an kouri depi premye login) oswa **itilizasyon** (tan an konte sèlman pandan kliyan an konekte, ak bouton Kanpe ak kanpe otomatik apre `idle_pause_minutes`, 5 pa defo). Mòd itilizasyon an pa depann de lè gateway la. | 4.5, 4.6 |

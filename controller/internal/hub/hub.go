@@ -25,9 +25,11 @@ import (
 
 // Store is the data the hub reads and writes. *store.Store implements it.
 type Store interface {
-	GatewayByToken(ctx context.Context, tokenHash []byte) (string, error)
-	GatewayHello(ctx context.Context, id, version string, clockSkewMS int64, now time.Time) (int64, error)
+	GatewayByToken(ctx context.Context, tokenHash []byte) (store.GatewayAuth, error)
+	GatewayHello(ctx context.Context, id, version string, clockSkewMS int64, now time.Time, ticketsRev int64) (store.Hello, error)
 	GatewayHeartbeat(ctx context.Context, id string, data []byte, now time.Time) error
+	TicketsPage(ctx context.Context, siteID string, afterRev int64, limit int) ([]store.SyncTicket, error)
+	GatewayTicketsAck(ctx context.Context, id string, rev int64) error
 }
 
 const (
@@ -38,19 +40,30 @@ const (
 	// offline: its connection is closed.
 	silenceTimeout = 90 * time.Second
 	writeTimeout   = 10 * time.Second
+	// A tickets.sync carries at most ticketsPageSize tickets (section 3.3).
+	ticketsPageSize = 1000
 )
 
 type Hub struct {
-	store   Store
-	now     func() time.Time
-	silence time.Duration
+	store    Store
+	now      func() time.Time
+	silence  time.Duration
+	pageSize int
 
 	mu    sync.Mutex
-	conns map[string]*websocket.Conn // by gateway ID
+	conns map[string]*gateway // by gateway ID
+}
+
+// gateway is a connected gateway.
+type gateway struct {
+	id      string
+	siteID  string
+	conn    *websocket.Conn
+	tickets chan struct{} // the site's tickets changed
 }
 
 func New(st Store) *Hub {
-	return &Hub{store: st, now: time.Now, silence: silenceTimeout, conns: map[string]*websocket.Conn{}}
+	return &Hub{store: st, now: time.Now, silence: silenceTimeout, pageSize: ticketsPageSize, conns: map[string]*gateway{}}
 }
 
 // Online reports whether the gateway is connected.
@@ -61,13 +74,28 @@ func (h *Hub) Online(id string) bool {
 }
 
 // Revoke tells a connected gateway that it was revoked and closes its
-// connection. The gateway's token must already be gone from the database.
+// connection. The gateway must already be revoked in the database.
 func (h *Hub) Revoke(id string) {
 	h.mu.Lock()
-	conn := h.conns[id]
+	g := h.conns[id]
 	h.mu.Unlock()
-	if conn != nil {
-		go revoke(conn)
+	if g != nil {
+		go revoke(g.conn)
+	}
+}
+
+// TicketsChanged tells the connected gateways of the site that its tickets
+// changed, after the change was committed. Each one gets the tickets it lacks.
+func (h *Hub) TicketsChanged(siteID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, g := range h.conns {
+		if g.siteID == siteID {
+			select {
+			case g.tickets <- struct{}{}:
+			default: // already told
+			}
+		}
 	}
 }
 
@@ -75,11 +103,11 @@ func (h *Hub) Revoke(id string) {
 // reconnect once the controller is back.
 func (h *Hub) Shutdown() {
 	h.mu.Lock()
-	conns := slices.Collect(maps.Values(h.conns))
+	gateways := slices.Collect(maps.Values(h.conns))
 	h.mu.Unlock()
 	var wg sync.WaitGroup
-	for _, conn := range conns {
-		wg.Go(func() { conn.Close(websocket.StatusGoingAway, "controller shutting down") })
+	for _, g := range gateways {
+		wg.Go(func() { g.conn.Close(websocket.StatusGoingAway, "controller shutting down") })
 	}
 	wg.Wait()
 }
@@ -90,9 +118,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing bearer token", http.StatusUnauthorized)
 		return
 	}
-	id, err := h.store.GatewayByToken(r.Context(), auth.HashToken(token))
+	// A token the controller does not know gets a 401. The gateway keeps it
+	// and tries again later: the controller may have lost its database.
+	gw, err := h.store.GatewayByToken(r.Context(), auth.HashToken(token))
 	if errors.Is(err, store.ErrNotFound) {
-		http.Error(w, "unknown or revoked gateway", http.StatusUnauthorized)
+		http.Error(w, "unknown gateway token", http.StatusUnauthorized)
 		return
 	}
 	if err != nil {
@@ -102,39 +132,64 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
-		log.Printf("hub: gateway %s: %v", id, err)
+		log.Printf("hub: gateway %s: %v", gw.ID, err)
 		return
 	}
 	conn.SetReadLimit(protocol.MaxMessageSize)
-	h.add(id, conn)
-	defer h.remove(id, conn)
-	err = h.serve(context.Background(), id, conn)
-	log.Printf("hub: gateway %s disconnected: %v", id, err)
+	// Only a revocation sent over an authenticated connection revokes the
+	// gateway: an offline gateway learns it when it connects again.
+	if gw.Revoked {
+		log.Printf("hub: gateway %s is revoked; telling it", gw.ID)
+		revoke(conn)
+		return
+	}
+	g := &gateway{id: gw.ID, siteID: gw.SiteID, conn: conn, tickets: make(chan struct{}, 1)}
+	h.add(g)
+	defer h.remove(g)
+	err = h.serve(context.Background(), g)
+	log.Printf("hub: gateway %s disconnected: %v", g.id, err)
 }
 
-// add registers conn as the gateway's connection, closing the one it
-// replaces. It runs before hello, so that Revoke, which runs after the
-// database update, always finds a connection that got past the token check.
-func (h *Hub) add(id string, conn *websocket.Conn) {
+// add registers g as the gateway's connection, closing the one it replaces.
+// It runs before hello, so that Revoke, which runs after the database update,
+// always finds a connection that got past the token check.
+func (h *Hub) add(g *gateway) {
 	h.mu.Lock()
-	old := h.conns[id]
-	h.conns[id] = conn
+	old := h.conns[g.id]
+	h.conns[g.id] = g
 	h.mu.Unlock()
 	if old != nil {
-		log.Printf("hub: gateway %s connected again; closing its previous connection", id)
-		go old.Close(protocol.CloseReplaced, "replaced by a new connection")
+		log.Printf("hub: gateway %s connected again; closing its previous connection", g.id)
+		go old.conn.Close(protocol.CloseReplaced, "replaced by a new connection")
 	}
 }
 
-func (h *Hub) remove(id string, conn *websocket.Conn) {
+func (h *Hub) remove(g *gateway) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.conns[id] == conn {
-		delete(h.conns, id)
+	if h.conns[g.id] == g {
+		delete(h.conns, g.id)
 	}
 }
 
-func (h *Hub) serve(ctx context.Context, id string, conn *websocket.Conn) error {
+// ticketSync is where a gateway's tickets.sync stands.
+type ticketSync struct {
+	acked int64 // rev the gateway has
+	sent  int64 // to_rev of the page awaiting its ack, 0 if none
+	// The tickets up to firstUpTo, the site's rev when a gateway with no
+	// tickets said hello, are left out if they are finished: the gateway does
+	// not have them, and they never change again (section 4.8). A ticket that
+	// changes later gets a new rev above firstUpTo.
+	firstUpTo int64
+}
+
+type received struct {
+	msg protocol.Message
+	err error
+}
+
+func (h *Hub) serve(ctx context.Context, g *gateway) error {
+	id, conn := g.id, g.conn
 	msg, err := read(ctx, conn, helloTimeout)
 	if err != nil {
 		return err
@@ -152,7 +207,7 @@ func (h *Hub) serve(ctx context.Context, id string, conn *websocket.Conn) error 
 		return fmt.Errorf("unsupported protocol %d", hello.Protocol)
 	}
 	now := h.now()
-	lastEventSeq, err := h.store.GatewayHello(ctx, id, hello.Version, hello.Time.Sub(now).Milliseconds(), now)
+	info, err := h.store.GatewayHello(ctx, id, hello.Version, hello.Time.Sub(now).Milliseconds(), now, hello.TicketsRev)
 	if errors.Is(err, store.ErrNotFound) {
 		revoke(conn) // between the token check and now
 		return errors.New("revoked")
@@ -161,24 +216,60 @@ func (h *Hub) serve(ctx context.Context, id string, conn *websocket.Conn) error 
 		conn.Close(websocket.StatusInternalError, "internal error")
 		return err
 	}
-	if err := send(ctx, conn, protocol.Welcome{GatewayID: id, ServerTime: now, HeartbeatS: heartbeatS, LastEventSeq: lastEventSeq}); err != nil {
+	if err := send(ctx, conn, protocol.Welcome{GatewayID: id, ServerTime: now, HeartbeatS: heartbeatS, LastEventSeq: info.LastEventSeq}); err != nil {
 		return err
 	}
-	log.Printf("hub: gateway %s connected (version %s, clock %v off)", id, hello.Version, hello.Time.Sub(now).Round(time.Second))
+	log.Printf("hub: gateway %s connected (version %s, clock %v off, tickets rev %d of %d)",
+		id, hello.Version, hello.Time.Sub(now).Round(time.Second), hello.TicketsRev, info.SiteTicketsRev)
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	msgs := make(chan received)
+	go func() {
+		for {
+			msg, err := read(ctx, conn, h.silence)
+			select {
+			case msgs <- received{msg, err}:
+			case <-ctx.Done():
+				return
+			}
+			var bad badMessage
+			if err != nil && !errors.As(err, &bad) {
+				return
+			}
+		}
+	}()
+
+	sync := ticketSync{acked: hello.TicketsRev}
+	if hello.TicketsRev == 0 {
+		sync.firstUpTo = info.SiteTicketsRev
+	}
+	if err := h.sendTickets(ctx, g, &sync); err != nil {
+		return err
+	}
 	for {
-		msg, err := read(ctx, conn, h.silence)
+		var r received
+		select {
+		case <-g.tickets:
+			if sync.sent == 0 {
+				if err := h.sendTickets(ctx, g, &sync); err != nil {
+					return err
+				}
+			}
+			continue
+		case r = <-msgs:
+		}
 		var bad badMessage
-		if errors.As(err, &bad) {
+		if errors.As(r.err, &bad) {
 			if err := send(ctx, conn, bad.reply); err != nil {
 				return err
 			}
 			continue
 		}
-		if err != nil {
-			return err
+		if r.err != nil {
+			return r.err
 		}
-		switch m := msg.(type) {
+		switch m := r.msg.(type) {
 		case protocol.Heartbeat:
 			data, _ := json.Marshal(m)
 			now := h.now()
@@ -188,12 +279,54 @@ func (h *Hub) serve(ctx context.Context, id string, conn *websocket.Conn) error 
 			if err := send(ctx, conn, protocol.HeartbeatAck{ServerTime: now}); err != nil {
 				return err
 			}
+		case protocol.TicketsAck:
+			if sync.sent == 0 || m.Rev != sync.sent {
+				log.Printf("hub: gateway %s: tickets.ack of rev %d ignored, expected %d", id, m.Rev, sync.sent)
+				continue
+			}
+			if err := h.store.GatewayTicketsAck(ctx, id, m.Rev); err != nil {
+				return err
+			}
+			sync.acked, sync.sent = m.Rev, 0
+			if err := h.sendTickets(ctx, g, &sync); err != nil {
+				return err
+			}
 		case protocol.Error:
 			log.Printf("hub: gateway %s reports %s about %s: %s", id, m.Code, m.About, m.Message)
 		default:
-			log.Printf("hub: gateway %s: %s ignored", id, msg.Type())
+			log.Printf("hub: gateway %s: %s ignored", id, r.msg.Type())
 		}
 	}
+}
+
+// sendTickets sends the next page of the site's tickets the gateway lacks,
+// if there is one. The gateway gets the following page once it acks it.
+func (h *Hub) sendTickets(ctx context.Context, g *gateway, sync *ticketSync) error {
+	page, err := h.store.TicketsPage(ctx, g.siteID, sync.acked, h.pageSize+1)
+	if err != nil {
+		return fmt.Errorf("tickets of site %s after rev %d: %w", g.siteID, sync.acked, err)
+	}
+	if len(page) == 0 {
+		return nil
+	}
+	more := len(page) > h.pageSize
+	if more {
+		page = page[:h.pageSize]
+	}
+	msg := protocol.TicketsSync{FromRev: sync.acked, ToRev: page[len(page)-1].Rev, More: more, Tickets: make([]protocol.Ticket, 0, len(page))}
+	now := h.now()
+	for _, t := range page {
+		if t.Rev <= sync.firstUpTo && t.State.Finished(now) {
+			continue
+		}
+		msg.Tickets = append(msg.Tickets, t.Ticket)
+	}
+	if err := send(ctx, g.conn, msg); err != nil {
+		return err
+	}
+	sync.sent = msg.ToRev
+	log.Printf("hub: gateway %s: tickets.sync of revs %d to %d, %d tickets", g.id, msg.FromRev, msg.ToRev, len(msg.Tickets))
+	return nil
 }
 
 // badMessage is a message Decode refused; the connection stays open.

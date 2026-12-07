@@ -19,6 +19,9 @@ import (
 var (
 	errRevoked             = errors.New("the controller revoked this gateway")
 	errUnsupportedProtocol = errors.New("the controller does not support this gateway's protocol version")
+	// A 401 is not a revocation: a controller restored from an old backup,
+	// or whose database was lost, does not know the token either.
+	errTokenRejected = errors.New("the controller does not know this gateway's token (HTTP 401); it may have lost its database")
 )
 
 const (
@@ -28,6 +31,9 @@ const (
 	replyTimeout = 10 * time.Second
 	// A connection that lasted stableAfter resets the reconnection backoff.
 	stableAfter = time.Minute
+	// After a 401, or a protocol the controller does not support, the
+	// gateway tries again after slowRetry.
+	slowRetry = time.Hour
 )
 
 // Client keeps the gateway connected to its controller.
@@ -39,19 +45,27 @@ type Client struct {
 	// state returns the gateway's state for heartbeats, without the time.
 	state func() protocol.Heartbeat
 	// revoked records that the controller revoked the gateway.
-	revoked      func() error
+	revoked func() error
+	// tickets stores the tickets of a tickets.sync, and the rev they bring
+	// the gateway to.
+	tickets      func(protocol.TicketsSync) error
 	replyTimeout time.Duration
+	slowRetry    time.Duration
 }
 
 // NewClient returns a client for the identity of an adopted gateway. now is
 // the gateway's clock, which only goes into messages: with a pin, connecting
 // does not depend on it.
-func NewClient(id store.Identity, version string, now func() time.Time, state func() protocol.Heartbeat, revoked func() error) *Client {
-	return &Client{id: id, version: version, tls: TLSConfig(id.Pin, now), now: now, state: state, revoked: revoked, replyTimeout: replyTimeout}
+func NewClient(id store.Identity, version string, now func() time.Time, state func() protocol.Heartbeat,
+	revoked func() error, tickets func(protocol.TicketsSync) error) *Client {
+	return &Client{id: id, version: version, tls: TLSConfig(id.Pin, now), now: now, state: state,
+		revoked: revoked, tickets: tickets, replyTimeout: replyTimeout, slowRetry: slowRetry}
 }
 
 // Run connects to the controller, and connects again whenever the
 // connection ends, until ctx is done or the controller revokes the gateway.
+// Only a revocation the controller sends over an authenticated connection
+// (close code 4001, or an error "revoked") stops it.
 func (c *Client) Run(ctx context.Context) {
 	failures := 0
 	for {
@@ -67,9 +81,13 @@ func (c *Client) Run(ctx context.Context) {
 			return
 		}
 		var wait time.Duration
-		if errors.Is(err, errUnsupportedProtocol) {
-			wait = time.Hour
-		} else {
+		switch {
+		case errors.Is(err, errTokenRejected):
+			log.Print("controller: warning: the gateway keeps its token and tickets, and logins go on")
+			wait = c.slowRetry
+		case errors.Is(err, errUnsupportedProtocol):
+			wait = c.slowRetry
+		default:
 			if connected >= stableAfter {
 				failures = 0
 			} else {
@@ -103,7 +121,7 @@ func (c *Client) connect(ctx context.Context) (time.Duration, error) {
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + c.id.Token}},
 	})
 	if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-		return 0, fmt.Errorf("%w (HTTP 401)", errRevoked)
+		return 0, errTokenRejected
 	}
 	if err != nil {
 		return 0, err
@@ -182,7 +200,19 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 				waiting = time.After(c.replyTimeout)
 			case protocol.HeartbeatAck:
 				waiting = nil
+			case protocol.TicketsSync:
+				if err := c.tickets(m); err != nil {
+					return fmt.Errorf("storing the tickets of revs %d to %d: %w", m.FromRev, m.ToRev, err)
+				}
+				c.id.TicketsRev = m.ToRev
+				log.Printf("controller: %d tickets stored, revs %d to %d", len(m.Tickets), m.FromRev, m.ToRev)
+				if err := send(ctx, conn, protocol.TicketsAck{Rev: m.ToRev}); err != nil {
+					return err
+				}
 			case protocol.Error:
+				if m.Code == protocol.ErrorRevoked {
+					return fmt.Errorf("%w (error %q)", errRevoked, m.Message)
+				}
 				log.Printf("controller: error %s about %q: %s", m.Code, m.About, m.Message)
 			default:
 				log.Printf("controller: %s ignored", msg.Type())

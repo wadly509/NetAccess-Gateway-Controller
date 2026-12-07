@@ -18,12 +18,16 @@ import (
 type fakeSessions struct {
 	code     string // the only valid code
 	revoked  bool   // the gateway was revoked
+	err      error  // the ticket's refusal
 	loggedIn map[netip.Addr]bool
 }
 
 func (f *fakeSessions) Login(code string, ip netip.Addr, mac net.HardwareAddr) error {
 	if f.revoked {
 		return session.ErrGatewayRevoked
+	}
+	if f.err != nil {
+		return f.err
 	}
 	if code != f.code {
 		return session.ErrInvalidTicket
@@ -93,6 +97,23 @@ func TestLoginRevokedGateway(t *testing.T) {
 	}
 	if n := len(s.failures[netip.MustParseAddr("10.10.0.100")]); n != 1 {
 		t.Fatalf("%d failures counted, want 1", n)
+	}
+}
+
+func TestLoginRefusedTicket(t *testing.T) {
+	for err, want := range map[error]string{
+		session.ErrTicketRevoked:  "Tikè sa a anile.",
+		session.ErrTicketNotValid: "Tikè sa a pa valid ankò.",
+	} {
+		s := newServer()
+		s.sessions.(*fakeSessions).err = err
+		w := do(s, http.MethodPost, "http://10.10.0.1/login", url.Values{"code": {"ABCD2345"}}.Encode())
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("%v: page does not say %q:\n%s", err, want, w.Body)
+		}
+		if n := len(s.failures[netip.MustParseAddr("10.10.0.100")]); n != 1 {
+			t.Errorf("%v: %d failures counted, want 1", err, n)
+		}
 	}
 }
 

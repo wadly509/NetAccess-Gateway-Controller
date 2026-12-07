@@ -19,11 +19,18 @@ import (
 // each connection.
 func fakeController(t *testing.T, serve func(conn *websocket.Conn)) (store.Identity, *atomic.Int32) {
 	t.Helper()
+	return fakeControllerFunc(t, func() bool { return true }, serve)
+}
+
+// fakeControllerFunc is fakeController, but it knows the token "secret" only
+// while known returns true.
+func fakeControllerFunc(t *testing.T, known func() bool, serve func(conn *websocket.Conn)) (store.Identity, *atomic.Int32) {
+	t.Helper()
 	var connections atomic.Int32
 	now := time.Now()
 	cert := newCert(t, now.Add(-time.Hour), now.AddDate(10, 0, 0))
 	srv := serveTLS(t, cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret" {
+		if r.Header.Get("Authorization") != "Bearer secret" || !known() {
 			http.Error(w, "unknown or revoked gateway", http.StatusUnauthorized)
 			return
 		}
@@ -44,7 +51,8 @@ func fakeController(t *testing.T, serve func(conn *websocket.Conn)) (store.Ident
 func newClient(id store.Identity, clock time.Time) (*Client, chan struct{}) {
 	revoked := make(chan struct{})
 	state := func() protocol.Heartbeat { return protocol.Heartbeat{UptimeS: 86400, ActiveSessions: 3} }
-	c := NewClient(id, "0.2.0", func() time.Time { return clock }, state, func() error { close(revoked); return nil })
+	tickets := func(protocol.TicketsSync) error { return nil }
+	c := NewClient(id, "0.2.0", func() time.Time { return clock }, state, func() error { close(revoked); return nil }, tickets)
 	return c, revoked
 }
 
@@ -107,36 +115,118 @@ func TestHelloAndHeartbeats(t *testing.T) {
 	}
 }
 
+// A revocation comes over an authenticated connection: close code 4001, or
+// an error "revoked" (section 2.3).
 func TestRevoked(t *testing.T) {
-	// A connected gateway learns it from close code 4001.
-	id, _ := fakeController(t, func(conn *websocket.Conn) {
-		receive(conn)
-		reply(conn, protocol.Error{Code: protocol.ErrorRevoked, Message: "gateway revoked"})
-		conn.Close(protocol.CloseRevoked, "gateway revoked")
-	})
-	c, revoked := newClient(id, time.Now())
-	done := make(chan struct{})
-	go func() { c.Run(context.Background()); close(done) }()
-	for what, ch := range map[string]chan struct{}{"revocation recorded": revoked, "Run returned": done} {
-		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("close 4001: %s did not happen", what)
+	for name, serve := range map[string]func(conn *websocket.Conn){
+		"close 4001": func(conn *websocket.Conn) {
+			receive(conn)
+			conn.Close(protocol.CloseRevoked, "gateway revoked")
+		},
+		"error revoked": func(conn *websocket.Conn) {
+			receive(conn)
+			reply(conn, protocol.Error{Code: protocol.ErrorRevoked, Message: "gateway revoked"})
+			receive(conn) // the connection stays open until the gateway closes it
+		},
+	} {
+		id, _ := fakeController(t, serve)
+		c, revoked := newClient(id, time.Now())
+		done := make(chan struct{})
+		go func() { c.Run(context.Background()); close(done) }()
+		for what, ch := range map[string]chan struct{}{"revocation recorded": revoked, "Run returned": done} {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: %s did not happen", name, what)
+			}
 		}
 	}
+}
 
-	// An offline gateway learns it from a 401 when it connects again.
-	id, connections := fakeController(t, func(*websocket.Conn) {})
-	id.Token = "revoked"
-	c, revoked = newClient(id, time.Now())
-	go c.Run(context.Background())
+// A 401 is not a revocation: the gateway keeps its token, tries again after
+// slowRetry, and is back to normal once the controller knows it again.
+func TestTokenRejected(t *testing.T) {
+	var known atomic.Bool
+	hello := make(chan struct{}, 1)
+	id, connections := fakeControllerFunc(t, known.Load, func(conn *websocket.Conn) {
+		receive(conn)
+		hello <- struct{}{}
+		reply(conn, protocol.Welcome{GatewayID: "g1", HeartbeatS: 30})
+		receive(conn)
+	})
+	c, revoked := newClient(id, time.Now())
+	c.slowRetry = 300 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	time.Sleep(100 * time.Millisecond)
+	if n := connections.Load(); n != 0 {
+		t.Fatalf("%d connections with an unknown token", n)
+	}
+	known.Store(true) // the controller's database is back
+	select {
+	case <-hello:
+	case <-revoked:
+		t.Fatal("a 401 revoked the gateway")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gateway did not connect again")
+	}
 	select {
 	case <-revoked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("401: revocation not recorded")
+		t.Fatal("a 401 revoked the gateway")
+	default:
 	}
-	if n := connections.Load(); n != 0 {
-		t.Fatalf("%d connections accepted with a revoked token", n)
+}
+
+func TestTicketsSync(t *testing.T) {
+	sync := protocol.TicketsSync{FromRev: 4031, ToRev: 5031, Tickets: []protocol.Ticket{{Code: "KLTCSWDC"}}}
+	acks := make(chan protocol.Message, 1)
+	hellos := make(chan protocol.Hello, 2)
+	var n atomic.Int32
+	id, _ := fakeController(t, func(conn *websocket.Conn) {
+		msg, _ := receive(conn)
+		hellos <- msg.(protocol.Hello)
+		reply(conn, protocol.Welcome{GatewayID: "g1", HeartbeatS: 30})
+		if n.Add(1) > 1 {
+			receive(conn)
+			return
+		}
+		reply(conn, sync)
+		for {
+			msg, err := receive(conn)
+			if err != nil {
+				return
+			}
+			if _, ok := msg.(protocol.TicketsAck); ok {
+				acks <- msg
+				conn.Close(websocket.StatusGoingAway, "restarting")
+				return
+			}
+		}
+	})
+	stored := make(chan protocol.TicketsSync, 1)
+	c, _ := newClient(id, time.Now())
+	c.tickets = func(s protocol.TicketsSync) error { stored <- s; return nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	select {
+	case ack := <-acks:
+		if s := <-stored; ack != (protocol.TicketsAck{Rev: 5031}) || s.ToRev != 5031 || len(s.Tickets) != 1 {
+			t.Fatalf("ack %#v after storing %+v", ack, s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no tickets.ack")
+	}
+	// After a reconnection, hello gives the new rev.
+	<-hellos
+	select {
+	case h := <-hellos:
+		if h.TicketsRev != 5031 {
+			t.Fatalf("hello after the sync has tickets_rev %d, want 5031", h.TicketsRev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reconnection")
 	}
 }
 

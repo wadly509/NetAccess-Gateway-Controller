@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -14,14 +15,29 @@ import (
 
 	"netaccess/gateway/internal/netfw"
 	"netaccess/gateway/internal/store"
+	"netaccess/protocol"
 )
 
 var (
 	ErrInvalidTicket  = errors.New("invalid ticket")
 	ErrTicketExpired  = errors.New("ticket expired")
 	ErrQuotaExceeded  = errors.New("ticket data used up")
+	ErrTicketRevoked  = errors.New("ticket revoked")
+	ErrTicketNotValid = errors.New("ticket past its valid_until")
 	ErrGatewayRevoked = errors.New("gateway revoked by its controller")
 )
+
+// refusals gives the login error for each reason a ticket refuses sessions.
+var refusals = map[string]error{
+	protocol.EndExpired:        ErrTicketExpired,
+	protocol.EndQuota:          ErrQuotaExceeded,
+	protocol.EndRevoked:        ErrTicketRevoked,
+	protocol.RefusedValidUntil: ErrTicketNotValid,
+}
+
+// keepFinished is how long the gateway keeps a finished ticket, so that a
+// customer back with an old code learns it expired (section 4.8).
+const keepFinished = 30 * 24 * time.Hour
 
 // Firewall grants and removes client access. *netfw.Firewall implements it.
 type Firewall interface {
@@ -106,11 +122,11 @@ func (m *Manager) Login(code string, ip netip.Addr, mac net.HardwareAddr) error 
 		return err
 	}
 	now := m.now()
-	switch endReason(t, now) {
-	case "expired":
-		return ErrTicketExpired
-	case "quota":
-		return ErrQuotaExceeded
+	if reason := t.State().Refusal(now); reason != "" {
+		if err, ok := refusals[reason]; ok {
+			return err
+		}
+		return fmt.Errorf("ticket %s refused: %s", code, reason)
 	}
 	sessions, err := m.store.ActiveSessions()
 	if err != nil {
@@ -197,10 +213,24 @@ func (m *Manager) Tick() error {
 	return nil
 }
 
-// Run calls Tick every interval until ctx is done.
+// Clean deletes the tickets finished for more than 30 days, with their
+// sessions.
+func (m *Manager) Clean() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, err := m.store.Clean(m.now(), keepFinished)
+	if n > 0 {
+		log.Printf("session: deleted %d tickets finished for more than %v", n, keepFinished)
+	}
+	return err
+}
+
+// Run calls Tick every interval, and Clean every day, until ctx is done.
 func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	daily := time.NewTicker(24 * time.Hour)
+	defer daily.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -208,6 +238,10 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 			if err := m.Tick(); err != nil {
 				log.Printf("session: %v", err)
+			}
+		case <-daily.C:
+			if err := m.Clean(); err != nil {
+				log.Printf("session: clean: %v", err)
 			}
 		}
 	}
@@ -226,13 +260,12 @@ func (m *Manager) end(s store.Session, reason string) error {
 	return m.store.EndSession(s.ID, m.now(), reason)
 }
 
-// endReason returns why the ticket can no longer be used, or "" if it can.
+// endReason returns why a session on the ticket must end, or "" if it can go
+// on. Past valid_until, a session already open runs until its own limits.
 func endReason(t store.Ticket, now time.Time) string {
-	switch {
-	case t.Expired(now):
-		return "expired"
-	case t.QuotaExceeded():
-		return "quota"
+	switch reason := t.State().Refusal(now); reason {
+	case protocol.EndExpired, protocol.EndQuota, protocol.EndRevoked:
+		return reason
 	}
 	return ""
 }

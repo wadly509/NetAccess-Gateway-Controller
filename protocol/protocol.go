@@ -117,15 +117,16 @@ type ConfigPush struct {
 
 // Plan is a kind of ticket on sale.
 type Plan struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	TimeMode         string `json:"time_mode"`
-	Minutes          int    `json:"minutes"`
-	IdlePauseMinutes int    `json:"idle_pause_minutes"` // usage mode only, 0 means never
-	DataMB           int    `json:"data_mb"`            // 0 means unlimited
-	DownKbps         int    `json:"down_kbps"`          // 0 means unlimited
-	UpKbps           int    `json:"up_kbps"`            // 0 means unlimited
-	PriceHTG         int    `json:"price_htg"`
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	TimeMode              string `json:"time_mode"`
+	Minutes               int    `json:"minutes"`
+	IdlePauseMinutes      int    `json:"idle_pause_minutes"`        // usage mode only, 0 means never
+	IdleThresholdKBPerMin int    `json:"idle_threshold_kb_per_min"` // a minute with less traffic counts as idle
+	DataMB                int    `json:"data_mb"`                   // 0 means unlimited
+	DownKbps              int    `json:"down_kbps"`                 // 0 means unlimited
+	UpKbps                int    `json:"up_kbps"`                   // 0 means unlimited
+	PriceHTG              int    `json:"price_htg"`
 }
 
 // ConfigAck answers ConfigPush once the gateway applied it, or refused it.
@@ -146,19 +147,20 @@ type TicketsSync struct {
 // Ticket is a ticket as a gateway stores it. The fields after Revoked come
 // from the other gateways of the site, and differ for each gateway.
 type Ticket struct {
-	Code             string     `json:"code"`
-	TimeMode         string     `json:"time_mode"`
-	Minutes          int        `json:"minutes"`
-	IdlePauseMinutes int        `json:"idle_pause_minutes"`
-	DataMB           int        `json:"data_mb"`
-	DownKbps         int        `json:"down_kbps"`
-	UpKbps           int        `json:"up_kbps"`
-	ValidUntil       time.Time  `json:"valid_until"`
-	Revoked          bool       `json:"revoked"`
-	ActivatedAt      *time.Time `json:"activated_at"`      // first login on any gateway
-	BytesElsewhere   int64      `json:"bytes_elsewhere"`   // data used on the other gateways
-	SecondsElsewhere int64      `json:"seconds_elsewhere"` // time counted on the other gateways
-	ReplacedAt       *time.Time `json:"replaced_at"`       // latest login on another gateway
+	Code                  string     `json:"code"`
+	TimeMode              string     `json:"time_mode"`
+	Minutes               int        `json:"minutes"`
+	IdlePauseMinutes      int        `json:"idle_pause_minutes"`
+	IdleThresholdKBPerMin int        `json:"idle_threshold_kb_per_min"`
+	DataMB                int        `json:"data_mb"`
+	DownKbps              int        `json:"down_kbps"`
+	UpKbps                int        `json:"up_kbps"`
+	ValidUntil            time.Time  `json:"valid_until"`
+	Revoked               bool       `json:"revoked"`
+	ActivatedAt           *time.Time `json:"activated_at"`      // first login on any gateway
+	BytesElsewhere        int64      `json:"bytes_elsewhere"`   // data used on the other gateways
+	SecondsElsewhere      int64      `json:"seconds_elsewhere"` // time counted on the other gateways
+	ReplacedAt            *time.Time `json:"replaced_at"`       // latest login on another gateway
 }
 
 // TicketsAck answers TicketsSync once the gateway stored the tickets.

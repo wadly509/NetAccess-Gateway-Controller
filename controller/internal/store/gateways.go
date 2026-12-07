@@ -31,6 +31,8 @@ type Gateway struct {
 	LastSeenAt        *time.Time
 	ClockSkewMS       *int64
 	LastHeartbeat     json.RawMessage
+	TicketsRev        int64 // last tickets.sync the gateway stored
+	SiteTicketsRev    int64 // last rev of the site's tickets
 	AdoptedAt         *time.Time
 	RevokedAt         *time.Time
 }
@@ -88,8 +90,10 @@ func (s *Store) Gateway(ctx context.Context, organizationID, id string) (Gateway
 		WHERE g.id = $1::uuid AND s.organization_id = $2::uuid`, id, organizationID))
 }
 
-// RevokeGateway revokes a gateway of the user's organization: its token, or
-// its adoption code if it is still pending, stops working.
+// RevokeGateway revokes a gateway of the user's organization: its adoption
+// code, if it is still pending, stops working. Its token stays, so that the
+// controller can tell the gateway it was revoked when it connects again
+// (section 2.3).
 func (s *Store) RevokeGateway(ctx context.Context, user User, id string, now time.Time) (Gateway, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -109,7 +113,7 @@ func (s *Store) RevokeGateway(ctx context.Context, user User, id string, now tim
 		return Gateway{}, ErrRevoked
 	}
 	g, err := scanGateway(tx.QueryRow(ctx, `UPDATE gateways g SET status = 'revoked', revoked_at = $2,
-		token_hash = NULL, adoption_code_hash = NULL, adoption_expires_at = NULL
+		adoption_code_hash = NULL, adoption_expires_at = NULL
 		WHERE g.id = $1::uuid RETURNING `+gatewayColumns, id, now))
 	if err != nil {
 		return Gateway{}, err
@@ -143,28 +147,48 @@ func (s *Store) Adopt(ctx context.Context, codeHash, tokenHash []byte, version, 
 	return a, err
 }
 
-// GatewayByToken returns the ID of the active gateway whose token has the
-// hash tokenHash, or ErrNotFound.
-func (s *Store) GatewayByToken(ctx context.Context, tokenHash []byte) (string, error) {
-	var id string
-	err := s.pool.QueryRow(ctx, `SELECT id::text FROM gateways WHERE token_hash = $1 AND status = 'active'`, tokenHash).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFound
-	}
-	return id, err
+// GatewayAuth is the gateway a token belongs to.
+type GatewayAuth struct {
+	ID      string
+	SiteID  string
+	Revoked bool
 }
 
-// GatewayHello records the hello of an active gateway and returns the last
-// outbox event stored for it. It returns ErrNotFound if the gateway is no
-// longer active.
-func (s *Store) GatewayHello(ctx context.Context, id, version string, clockSkewMS int64, now time.Time) (int64, error) {
-	var lastEventSeq int64
-	err := s.pool.QueryRow(ctx, `UPDATE gateways SET version = $2, clock_skew_ms = $3, last_seen_at = $4
-		WHERE id = $1::uuid AND status = 'active' RETURNING last_event_seq`, id, version, clockSkewMS, now).Scan(&lastEventSeq)
+// GatewayByToken returns the active or revoked gateway whose token has the
+// hash tokenHash, or ErrNotFound.
+func (s *Store) GatewayByToken(ctx context.Context, tokenHash []byte) (GatewayAuth, error) {
+	var g GatewayAuth
+	err := s.pool.QueryRow(ctx, `SELECT id::text, site_id::text, status = 'revoked' FROM gateways WHERE token_hash = $1`,
+		tokenHash).Scan(&g.ID, &g.SiteID, &g.Revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrNotFound
+		return GatewayAuth{}, ErrNotFound
 	}
-	return lastEventSeq, err
+	return g, err
+}
+
+// Hello is what a gateway's hello brings back.
+type Hello struct {
+	LastEventSeq   int64 // last outbox event stored for the gateway
+	SiteTicketsRev int64 // last rev of the site's tickets
+}
+
+// GatewayHello records the hello of an active gateway, which has the tickets
+// up to ticketsRev. It returns ErrNotFound if the gateway is no longer active.
+//
+// The site's tickets_rev rises to ticketsRev if it is lower, which happens
+// when the database was restored from a backup older than the gateway's last
+// sync: new tickets then get revs the gateway does not have yet.
+func (s *Store) GatewayHello(ctx context.Context, id, version string, clockSkewMS int64, now time.Time, ticketsRev int64) (Hello, error) {
+	var h Hello
+	err := s.pool.QueryRow(ctx, `WITH g AS (
+			UPDATE gateways SET version = $2, clock_skew_ms = $3, last_seen_at = $4, tickets_rev = $5
+			WHERE id = $1::uuid AND status = 'active' RETURNING site_id, last_event_seq)
+		UPDATE sites s SET tickets_rev = greatest(s.tickets_rev, $5) FROM g WHERE s.id = g.site_id
+		RETURNING g.last_event_seq, s.tickets_rev`, id, version, clockSkewMS, now, ticketsRev).Scan(&h.LastEventSeq, &h.SiteTicketsRev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Hello{}, ErrNotFound
+	}
+	return h, err
 }
 
 // GatewayHeartbeat keeps the latest heartbeat of a gateway, for the dashboard.
@@ -175,21 +199,23 @@ func (s *Store) GatewayHeartbeat(ctx context.Context, id string, data []byte, no
 
 const gatewayColumns = `g.id::text, g.site_id::text, g.name, g.status, g.adoption_expires_at,
 	coalesce(g.version, ''), coalesce(g.hostname, ''), coalesce(g.wan_mac::text, ''),
-	g.last_seen_at, g.clock_skew_ms, g.last_heartbeat, g.adopted_at, g.revoked_at`
+	g.last_seen_at, g.clock_skew_ms, g.last_heartbeat, g.tickets_rev,
+	(SELECT tickets_rev FROM sites WHERE id = g.site_id), g.adopted_at, g.revoked_at`
 
 func scanGateway(row pgx.Row) (Gateway, error) {
 	var g Gateway
 	err := row.Scan(&g.ID, &g.SiteID, &g.Name, &g.Status, &g.AdoptionExpiresAt,
 		&g.Version, &g.Hostname, &g.WANMAC,
-		&g.LastSeenAt, &g.ClockSkewMS, &g.LastHeartbeat, &g.AdoptedAt, &g.RevokedAt)
+		&g.LastSeenAt, &g.ClockSkewMS, &g.LastHeartbeat, &g.TicketsRev, &g.SiteTicketsRev, &g.AdoptedAt, &g.RevokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Gateway{}, ErrNotFound
 	}
 	return g, err
 }
 
-// audit records a user's action, in the transaction of the action.
-func audit(ctx context.Context, tx pgx.Tx, user User, action, target string, details map[string]any) error {
+// audit records a user's action, in the transaction of the action. details
+// is stored as JSON.
+func audit(ctx context.Context, tx pgx.Tx, user User, action, target string, details any) error {
 	_, err := tx.Exec(ctx, `INSERT INTO audit_log (user_id, action, target, details) VALUES ($1::uuid, $2, $3, $4)`,
 		user.ID, action, target, details)
 	return err

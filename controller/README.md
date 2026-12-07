@@ -2,12 +2,13 @@
 
 Kontwolè santral NetAccess la: dashboard, API ak baz done Postgres. Konsepsyon an nan [docs/controller-konsepsyon.md](../docs/controller-konsepsyon.md).
 
-**Kote nou ye:** Etap 1.
+**Kote nou ye:** Etap 2.
 - Migrasyon Postgres yo, `/healthz`, login API ak `audit_log` (Etap 0).
 - TLS: sètifika pa l ak anprent li (mòd lokal), oswa Let's Encrypt (mòd cloud).
 - Sit ak gateway, adopsyon, WebSocket gateway yo (online/offline, heartbeat), anile (Etap 1).
+- Plan, pakèt tikè, anile tikè, ak `tickets.sync` bay gateway yo (Etap 2).
 
-Tikè kontwolè a ak rapò yo vini nan Etap 2 ak 3.
+Rapò sesyon yo vini nan Etap 3.
 
 ## Devlopman (sou Mac la)
 
@@ -60,8 +61,16 @@ Tout wout yo eksepte `/healthz`, `/v1/login` ak `/v1/adopt` bezwen cookie login 
 | `POST /v1/sites` | owner, admin | Kreye yon sit: `{"name": "..."}` |
 | `POST /v1/sites/{id}/gateways` | owner, admin | Ajoute yon gateway. Repons lan gen `adoption_code` (valid 24 è, yon sèl fwa), `pin` ak `adopt_command`. |
 | `GET /v1/gateways/{id}` | tout | Eta gateway la: `status`, `online`, `last_seen_at`, `clock_skew_ms`, `last_heartbeat`… |
-| `POST /v1/gateways/{id}/revoke` | owner, admin | Anile gateway la. Si l konekte, koneksyon an fèmen ak kòd 4001. |
+| `POST /v1/gateways/{id}/revoke` | owner, admin | Anile gateway la. Si l konekte, koneksyon an fèmen ak kòd 4001; sinon, li resevwa 4001 lè l rekonekte. |
+| `POST /v1/plans` | owner, admin | Kreye yon plan: `{"name", "minutes", "time_mode", "idle_pause_minutes", "idle_threshold_kb_per_min", "data_mb", "down_kbps", "up_kbps", "price_htg"}`. Pa defo: `continuous`, 5, 20, e 0 pou rès yo (san limit, gratis). |
+| `GET /v1/plans` | tout | Plan ki pa achive yo |
+| `PATCH /v1/plans/{id}` | owner, admin | Chanje chan yo bay yo. Tikè ki deja kreye yo kenbe limit ak pri yo. |
+| `POST /v1/sites/{id}/ticket-batches` | owner, admin, seller | Kreye `{"plan_id", "count"}` tikè (1 a 10 000), ak `"valid_until"` si w vle (90 jou pa defo). Repons lan gen kòd yo. Gateway sit la ki konekte resevwa yo touswit. |
+| `GET /v1/tickets/{code}` | tout | Yon tikè (kòd la ka gen tirè, an miniskil) |
+| `POST /v1/tickets/{code}/revoke` | owner, admin | Anile yon tikè. Gateway yo fini sesyon l epi yo refize l. |
 | `POST /v1/adopt` | gateway | Gateway la bay kòd la epi l resevwa token li (5 kòd enkonu pa minit pa IP) |
 | `GET /v1/gateway/ws` | gateway | WebSocket gateway yo (token bearer) |
 
-Chak aksyon (`site.create`, `gateway.add`, `gateway.revoke`) ekri nan `audit_log`.
+Chak aksyon (`site.create`, `gateway.add`, `gateway.revoke`, `plan.create`, `plan.update`, `ticket_batch.create`, `ticket.revoke`) ekri nan `audit_log`.
+
+Yon gateway ki prezante yon token kontwolè a pa konnen jwenn `401`. Sa pa anile l: li kenbe token li epi l eseye ankò chak èdtan. Si w retabli yon backup Postgres ki pi vye pase yon adopsyon, retabli tou liy gateway la, oswa adopte gateway la ankò.

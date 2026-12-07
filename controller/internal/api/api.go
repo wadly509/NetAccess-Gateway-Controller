@@ -27,6 +27,12 @@ type Store interface {
 	Gateway(ctx context.Context, organizationID, id string) (store.Gateway, error)
 	RevokeGateway(ctx context.Context, user store.User, id string, now time.Time) (store.Gateway, error)
 	Adopt(ctx context.Context, codeHash, tokenHash []byte, version, hostname, wanMAC string, now time.Time) (store.Adoption, error)
+	CreatePlan(ctx context.Context, user store.User, p store.Plan) (store.Plan, error)
+	Plans(ctx context.Context, organizationID string) ([]store.Plan, error)
+	UpdatePlan(ctx context.Context, user store.User, id string, change func(*store.Plan) error) (store.Plan, error)
+	CreateBatch(ctx context.Context, user store.User, siteID, planID string, count int, validUntil time.Time) (store.Batch, error)
+	Ticket(ctx context.Context, organizationID, code string) (store.Ticket, error)
+	RevokeTicket(ctx context.Context, user store.User, code string, now time.Time) (store.Ticket, error)
 }
 
 // Hub serves the gateways' WebSocket. *hub.Hub implements it.
@@ -34,6 +40,7 @@ type Hub interface {
 	http.Handler
 	Online(id string) bool
 	Revoke(id string)
+	TicketsChanged(siteID string)
 }
 
 const (
@@ -81,6 +88,12 @@ func New(st Store, h Hub, ctrl Controller) *Server {
 	s.mux.HandleFunc("POST /v1/sites/{id}/gateways", s.withUser(s.addGateway, "owner", "admin"))
 	s.mux.HandleFunc("GET /v1/gateways/{id}", s.withUser(s.gateway, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/gateways/{id}/revoke", s.withUser(s.revokeGateway, "owner", "admin"))
+	s.mux.HandleFunc("POST /v1/plans", s.withUser(s.createPlan, "owner", "admin"))
+	s.mux.HandleFunc("GET /v1/plans", s.withUser(s.plans, "owner", "admin", "seller"))
+	s.mux.HandleFunc("PATCH /v1/plans/{id}", s.withUser(s.updatePlan, "owner", "admin"))
+	s.mux.HandleFunc("POST /v1/sites/{id}/ticket-batches", s.withUser(s.createBatch, "owner", "admin", "seller"))
+	s.mux.HandleFunc("GET /v1/tickets/{code}", s.withUser(s.ticket, "owner", "admin", "seller"))
+	s.mux.HandleFunc("POST /v1/tickets/{code}/revoke", s.withUser(s.revokeTicket, "owner", "admin"))
 	s.mux.HandleFunc("POST /v1/adopt", s.adopt)
 	s.mux.Handle("GET /v1/gateway/ws", h)
 	return s

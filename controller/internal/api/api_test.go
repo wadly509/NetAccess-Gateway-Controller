@@ -13,6 +13,7 @@ import (
 
 	"netaccess/controller/internal/auth"
 	"netaccess/controller/internal/store"
+	"netaccess/protocol"
 )
 
 type fakeStore struct {
@@ -20,8 +21,10 @@ type fakeStore struct {
 	users    map[string]store.User // by email
 	sessions map[string]string     // token hash -> email
 	logins   int
-	gateways map[string]*fakeGateway // by ID
-	audit    []string                // actions
+	gateways map[string]*fakeGateway  // by ID
+	plans    map[string]store.Plan    // by ID
+	tickets  map[string]*store.Ticket // by code
+	audit    []string                 // actions
 }
 
 type fakeGateway struct {
@@ -107,14 +110,84 @@ func (f *fakeStore) Adopt(_ context.Context, codeHash, tokenHash []byte, version
 	return store.Adoption{}, store.ErrNotFound
 }
 
+func (f *fakeStore) CreatePlan(_ context.Context, _ store.User, p store.Plan) (store.Plan, error) {
+	p.ID = fmt.Sprintf("00000000-0000-7000-8000-1%011d", len(f.plans)+1)
+	f.plans[p.ID] = p
+	f.audit = append(f.audit, "plan.create")
+	return p, nil
+}
+
+func (f *fakeStore) Plans(context.Context, string) ([]store.Plan, error) {
+	var plans []store.Plan
+	for _, p := range f.plans {
+		plans = append(plans, p)
+	}
+	return plans, nil
+}
+
+func (f *fakeStore) UpdatePlan(_ context.Context, _ store.User, id string, change func(*store.Plan) error) (store.Plan, error) {
+	p, ok := f.plans[id]
+	if !ok {
+		return store.Plan{}, store.ErrNoPlan
+	}
+	if err := change(&p); err != nil {
+		return store.Plan{}, err
+	}
+	f.plans[id] = p
+	f.audit = append(f.audit, "plan.update")
+	return p, nil
+}
+
+func (f *fakeStore) CreateBatch(_ context.Context, _ store.User, site, planID string, count int, validUntil time.Time) (store.Batch, error) {
+	if site != siteID {
+		return store.Batch{}, store.ErrNotFound
+	}
+	p, ok := f.plans[planID]
+	if !ok {
+		return store.Batch{}, store.ErrNoPlan
+	}
+	b := store.Batch{ID: "00000000-0000-7000-8000-200000000001", SiteID: site, PlanID: planID, Count: count, PriceHTG: p.PriceHTG, ValidUntil: validUntil}
+	for range count {
+		code := protocol.NewCode(8)
+		b.Codes = append(b.Codes, code)
+		f.tickets[code] = &store.Ticket{Code: code, SiteID: site, BatchID: b.ID, TimeMode: p.TimeMode, Minutes: p.Minutes,
+			PriceHTG: p.PriceHTG, ValidUntil: validUntil}
+	}
+	f.audit = append(f.audit, "ticket_batch.create")
+	return b, nil
+}
+
+func (f *fakeStore) Ticket(_ context.Context, _, code string) (store.Ticket, error) {
+	t, ok := f.tickets[code]
+	if !ok {
+		return store.Ticket{}, store.ErrNotFound
+	}
+	return *t, nil
+}
+
+func (f *fakeStore) RevokeTicket(_ context.Context, _ store.User, code string, now time.Time) (store.Ticket, error) {
+	t, ok := f.tickets[code]
+	if !ok {
+		return store.Ticket{}, store.ErrNotFound
+	}
+	if t.RevokedAt != nil {
+		return store.Ticket{}, store.ErrTicketRevoked
+	}
+	t.RevokedAt = &now
+	f.audit = append(f.audit, "ticket.revoke")
+	return *t, nil
+}
+
 type fakeHub struct {
 	http.Handler
 	online  map[string]bool
 	revoked []string
+	changed []string // sites whose tickets changed
 }
 
-func (h *fakeHub) Online(id string) bool { return h.online[id] }
-func (h *fakeHub) Revoke(id string)      { h.revoked = append(h.revoked, id) }
+func (h *fakeHub) Online(id string) bool        { return h.online[id] }
+func (h *fakeHub) Revoke(id string)             { h.revoked = append(h.revoked, id) }
+func (h *fakeHub) TicketsChanged(siteID string) { h.changed = append(h.changed, siteID) }
 
 const (
 	siteID = "0193a5c2-0000-7000-8000-00000000000a"
@@ -140,6 +213,8 @@ func newServerHub() (*Server, *fakeStore, *fakeHub) {
 		},
 		sessions: map[string]string{},
 		gateways: map[string]*fakeGateway{},
+		plans:    map[string]store.Plan{},
+		tickets:  map[string]*store.Ticket{},
 	}
 	h := &fakeHub{Handler: http.NotFoundHandler(), online: map[string]bool{}}
 	return New(st, h, Controller{URL: "https://192.168.1.10", Pin: pin}), st, h

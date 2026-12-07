@@ -11,6 +11,7 @@ import (
 
 	"netaccess/gateway/internal/netfw"
 	"netaccess/gateway/internal/store"
+	"netaccess/protocol"
 )
 
 type fakeFirewall struct {
@@ -84,13 +85,26 @@ func TestLoginInvalidCode(t *testing.T) {
 	}
 }
 
-func TestLoginRevokedGateway(t *testing.T) {
-	m, st, fw, now := setup(t)
-	active, unused := newTicket(t, st, 60, 0), newTicket(t, st, 60, 0)
-	if err := m.Login(active, ip1, macA); err != nil {
+// adopt makes the gateway adopt a controller, which sends it tickets.
+func adopt(t *testing.T, st *store.Store, tickets ...protocol.Ticket) {
+	t.Helper()
+	if _, err := st.Adopt(store.Identity{GatewayID: "g1", ControllerURL: "wss://ctrl/v1/gateway/ws", Token: "t"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SaveIdentity(store.Identity{GatewayID: "g1", ControllerURL: "wss://ctrl/v1/gateway/ws", Token: "t"}); err != nil {
+	if err := st.SaveTickets(tickets, int64(len(tickets))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func controllerTicket(code string, validUntil time.Time) protocol.Ticket {
+	return protocol.Ticket{Code: code, TimeMode: protocol.TimeModeContinuous, Minutes: 60, ValidUntil: validUntil}
+}
+
+func TestLoginRevokedGateway(t *testing.T) {
+	m, st, fw, now := setup(t)
+	active, unused := "ACTIVE23", "UNUSED23"
+	adopt(t, st, controllerTicket(active, now.AddDate(0, 0, 90)), controllerTicket(unused, now.AddDate(0, 0, 90)))
+	if err := m.Login(active, ip1, macA); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Revoke(*now); err != nil {
@@ -214,5 +228,63 @@ func TestRestore(t *testing.T) {
 	sessions, _ := st.ActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("%d active sessions, want 1", len(sessions))
+	}
+}
+
+func TestLoginRefusedTickets(t *testing.T) {
+	m, st, fw, now := setup(t)
+	revoked := controllerTicket("REVOKED2", now.AddDate(0, 0, 90))
+	revoked.Revoked = true
+	adopt(t, st, revoked, controllerTicket("PASTDATE", *now))
+	for code, want := range map[string]error{"REVOKED2": ErrTicketRevoked, "PASTDATE": ErrTicketNotValid} {
+		if err := m.Login(code, ip1, macA); !errors.Is(err, want) {
+			t.Errorf("Login(%s) = %v, want %v", code, err, want)
+		}
+	}
+	if len(fw.allowed) != 0 {
+		t.Fatalf("allowed = %v, want none", fw.allowed)
+	}
+}
+
+// The controller revokes a ticket in use: the next Tick ends its session.
+func TestTickEndsRevokedSession(t *testing.T) {
+	m, st, fw, now := setup(t)
+	ticket := controllerTicket("KLTCSWDC", now.AddDate(0, 0, 90))
+	adopt(t, st, ticket)
+	if err := m.Login(ticket.Code, ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	ticket.Revoked = true
+	if err := st.SaveTickets([]protocol.Ticket{ticket}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.allowed) != 0 {
+		t.Fatalf("allowed = %v after the ticket was revoked", fw.allowed)
+	}
+	if err := m.Login(ticket.Code, ip1, macA); !errors.Is(err, ErrTicketRevoked) {
+		t.Fatalf("Login = %v, want ErrTicketRevoked", err)
+	}
+}
+
+// A session that started before valid_until runs its full time (section 4.7).
+func TestSessionOutlivesValidUntil(t *testing.T) {
+	m, st, fw, now := setup(t)
+	adopt(t, st, controllerTicket("KLTCSWDC", now.Add(time.Minute)))
+	if err := m.Login("KLTCSWDC", ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(30 * time.Minute)
+	if err := m.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fw.allowed[ip1]; !ok {
+		t.Fatal("session ended at valid_until")
+	}
+	// Logging in again on another device moves the ticket, which is in use.
+	if err := m.Login("KLTCSWDC", ip2, macB); err != nil {
+		t.Fatalf("Login past valid_until of a ticket in use: %v", err)
 	}
 }

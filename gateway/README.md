@@ -79,8 +79,9 @@ sudo systemctl restart netaccess-gateway
 - **Ak `-pin`** (kontwolè lokal ak sètifika pa l): gateway la verifye anprent kle kontwolè a anvan l voye kòd la. Apre sa, nan chak koneksyon, li konpare sèlman anprent kle a: li pa gade ni dat sètifika a ni non an, paske lè yon Pi san RTC ka fo.
 - **San `-pin`**: si sètifika a soti nan yon CA piblik (kontwolè nan cloud), adopsyon an fèt san kesyon. Sinon, `adopt` montre anprent lan epi l mande `yes/no`: konpare l ak anprent ki sou dashboard la anvan w reponn.
 - Idantite a (token, anprent) nan `gateway.db`. Si w efase baz done a, fòk ou adopte ankò.
-- **Anile**: lè kontwolè a anile gateway la, gateway la efase token li, sesyon aktif yo kontinye, men tout nouvo login jwenn "Gateway sa a pa aktive.", menm apre yon rekòmansman. Yon nouvo `adopt` retire eta sa a.
-- Nan vèsyon sa a, tikè yo toujou lokal (`tickets create`). Tikè kontwolè a vini nan Etap 2 ([docs/controller-konsepsyon.md](../docs/controller-konsepsyon.md), seksyon 7).
+- **Tikè**: `adopt` efase tikè lokal yo ak sesyon yo, epi kontwolè a voye tikè sit la (`tickets.sync`, paj 1000 tikè). Nouvo tikè ak tikè anile rive touswit si gateway la konekte, oswa lè l rekonekte. Yon gateway adopte refize `tickets create`.
+- **Anile**: se sèlman lè kontwolè a voye kòd fèmen `4001` (oswa `error revoked`) sou yon koneksyon otantifye. Gateway la efase token li ak tikè ki poko aktive, sesyon aktif yo kontinye, men tout nouvo login jwenn "Gateway sa a pa aktive.", menm apre yon rekòmansman. Yon nouvo `adopt` retire eta sa a.
+- **HTTP 401** (kontwolè a pa konnen token an, pa egzanp apre yo retabli baz done l): gateway la **pa** anile. Li kenbe token an ak tikè li yo, login yo kontinye, li ekri yon avètisman nan log la epi l eseye ankò chak èdtan. Lè kontwolè a rekonèt li ankò, li retounen nòmal.
 
 ## Tikè
 
@@ -89,7 +90,11 @@ sudo netaccess-gateway tickets create -n 10 -minutes 60 -mb 500 -down 2048 -up 5
 sudo netaccess-gateway tickets list
 ```
 
-`-down` ak `-up` an kbit/s, `0` = san limit.
+`-down` ak `-up` an kbit/s, `0` = san limit. `tickets create` mache sèlman sou yon gateway ki pa adopte.
+
+- Tikè kontwolè a gen yon `valid_until` (90 jou pa defo): apre dat sa a, yon tikè ki poko aktive jwenn "Tikè sa a pa valid ankò.".
+- Lè l demare epi chak jou, gateway la efase tikè ki fini depi plis pase 30 jou (anvan sa, yo jwenn "Tikè sa a ekspire.").
+- **Mòd itilizasyon:** gateway la poko konte tan sesyon yo (Etap 4), kidonk yon tikè an mòd itilizasyon pa fini pa tan, sèlman pa done, `valid_until` oswa anilasyon.
 
 ## Limit nou konnen
 

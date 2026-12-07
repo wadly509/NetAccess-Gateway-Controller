@@ -33,6 +33,8 @@ type gatewayResponse struct {
 	LastSeenAt        *time.Time      `json:"last_seen_at"`
 	ClockSkewMS       *int64          `json:"clock_skew_ms"`
 	LastHeartbeat     json.RawMessage `json:"last_heartbeat"`
+	TicketsRev        int64           `json:"tickets_rev"`      // last tickets.sync the gateway stored
+	SiteTicketsRev    int64           `json:"site_tickets_rev"` // last rev of the site's tickets
 	AdoptionExpiresAt *time.Time      `json:"adoption_expires_at,omitempty"`
 	AdoptedAt         *time.Time      `json:"adopted_at"`
 	RevokedAt         *time.Time      `json:"revoked_at"`
@@ -43,6 +45,7 @@ func (s *Server) gatewayJSON(g store.Gateway) gatewayResponse {
 		ID: g.ID, SiteID: g.SiteID, Name: g.Name, Status: g.Status, Online: s.hub.Online(g.ID),
 		Version: g.Version, Hostname: g.Hostname, WANMAC: g.WANMAC,
 		LastSeenAt: g.LastSeenAt, ClockSkewMS: g.ClockSkewMS, LastHeartbeat: g.LastHeartbeat,
+		TicketsRev: g.TicketsRev, SiteTicketsRev: g.SiteTicketsRev,
 		AdoptionExpiresAt: g.AdoptionExpiresAt, AdoptedAt: g.AdoptedAt, RevokedAt: g.RevokedAt,
 	}
 }

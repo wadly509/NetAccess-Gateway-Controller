@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 const (
 	gatewayID = "0193a5c2-7d1e-7b3a-9f00-1c2d3e4f5a6b"
+	siteID    = "0193a5c2-0000-7000-8000-00000000000a"
 	token     = "gateway-token"
 )
 
@@ -27,25 +29,61 @@ type fakeStore struct {
 	revoked   bool
 	skewMS    int64
 	heartbeat []byte
+	tickets   []store.SyncTicket // of the site, by rev
+	acks      []int64
 }
 
-func (f *fakeStore) GatewayByToken(_ context.Context, tokenHash []byte) (string, error) {
+func (f *fakeStore) GatewayByToken(_ context.Context, tokenHash []byte) (store.GatewayAuth, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.revoked || string(tokenHash) != string(auth.HashToken(token)) {
-		return "", store.ErrNotFound
+	if string(tokenHash) != string(auth.HashToken(token)) {
+		return store.GatewayAuth{}, store.ErrNotFound
 	}
-	return gatewayID, nil
+	return store.GatewayAuth{ID: gatewayID, SiteID: siteID, Revoked: f.revoked}, nil
 }
 
-func (f *fakeStore) GatewayHello(_ context.Context, id, version string, clockSkewMS int64, _ time.Time) (int64, error) {
+func (f *fakeStore) GatewayHello(_ context.Context, id, version string, clockSkewMS int64, _ time.Time, ticketsRev int64) (store.Hello, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.revoked {
-		return 0, store.ErrNotFound
+		return store.Hello{}, store.ErrNotFound
 	}
 	f.skewMS = clockSkewMS
-	return 5120, nil
+	h := store.Hello{LastEventSeq: 5120, SiteTicketsRev: ticketsRev}
+	if n := len(f.tickets); n > 0 {
+		h.SiteTicketsRev = max(h.SiteTicketsRev, f.tickets[n-1].Rev)
+	}
+	return h, nil
+}
+
+func (f *fakeStore) TicketsPage(_ context.Context, site string, afterRev int64, limit int) ([]store.SyncTicket, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var page []store.SyncTicket
+	for _, t := range f.tickets {
+		if site == siteID && t.Rev > afterRev && len(page) < limit {
+			page = append(page, t)
+		}
+	}
+	return page, nil
+}
+
+func (f *fakeStore) GatewayTicketsAck(_ context.Context, id string, rev int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acks = append(f.acks, rev)
+	return nil
+}
+
+// addTicket gives the site a ticket under the next rev.
+func (f *fakeStore) addTicket(code string, revoked bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tickets = append(f.tickets, store.SyncTicket{
+		Rev:    int64(len(f.tickets) + 1),
+		Ticket: protocol.Ticket{Code: code, Revoked: revoked},
+		State:  protocol.TicketState{TimeMode: protocol.TimeModeContinuous, Minutes: 60, Revoked: revoked},
+	})
 }
 
 func (f *fakeStore) GatewayHeartbeat(_ context.Context, id string, data []byte, _ time.Time) error {
@@ -104,12 +142,18 @@ func receive(t *testing.T, conn *websocket.Conn) (protocol.Message, error) {
 // returns it after welcome.
 func connect(t *testing.T, srv *httptest.Server, gatewayTime time.Time) (*websocket.Conn, protocol.Welcome) {
 	t.Helper()
+	return connectRev(t, srv, gatewayTime, 0)
+}
+
+// connectRev is connect for a gateway that has the tickets up to ticketsRev.
+func connectRev(t *testing.T, srv *httptest.Server, gatewayTime time.Time, ticketsRev int64) (*websocket.Conn, protocol.Welcome) {
+	t.Helper()
 	conn, _, err := dial(t, srv, token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.CloseNow() })
-	write(t, conn, protocol.Hello{Protocol: protocol.Version, Version: "0.2.0", Time: gatewayTime})
+	write(t, conn, protocol.Hello{Protocol: protocol.Version, Version: "0.2.0", Time: gatewayTime, TicketsRev: ticketsRev})
 	msg, err := receive(t, conn)
 	if err != nil {
 		t.Fatal(err)
@@ -210,15 +254,93 @@ func TestRevoke(t *testing.T) {
 	st.revoked = true
 	st.mu.Unlock()
 	h.Revoke(gatewayID)
+	wantRevoked(t, conn)
+	waitOffline(t, h)
+
+	// A gateway offline when it was revoked learns it when it connects again,
+	// over the connection its token opens: a 401 would not revoke it.
+	conn, _, err := dial(t, srv, token)
+	if err != nil {
+		t.Fatalf("reconnecting after revoke: %v", err)
+	}
+	defer conn.CloseNow()
+	wantRevoked(t, conn)
+	if h.Online(gatewayID) {
+		t.Fatal("a revoked gateway is online")
+	}
+}
+
+func wantRevoked(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
 	msg, err := receive(t, conn)
 	if e, ok := msg.(protocol.Error); err != nil || !ok || e.Code != protocol.ErrorRevoked {
 		t.Fatalf("got %#v, %v, want a revoked error", msg, err)
 	}
 	wantClose(t, conn, protocol.CloseRevoked)
-	waitOffline(t, h)
-	if _, resp, err := dial(t, srv, token); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("reconnecting after revoke: %v, want 401", err)
+}
+
+// wantSync waits for the next tickets.sync and checks its revs and codes.
+func wantSync(t *testing.T, conn *websocket.Conn, from, to int64, more bool, codes ...string) {
+	t.Helper()
+	msg, err := receive(t, conn)
+	sync, ok := msg.(protocol.TicketsSync)
+	if err != nil || !ok {
+		t.Fatalf("got %#v, %v, want tickets.sync", msg, err)
 	}
+	var got []string
+	for _, tk := range sync.Tickets {
+		got = append(got, tk.Code)
+	}
+	if sync.FromRev != from || sync.ToRev != to || sync.More != more || strings.Join(got, " ") != strings.Join(codes, " ") {
+		t.Fatalf("tickets.sync %d to %d (more %v) with %v, want %d to %d (more %v) with %v",
+			sync.FromRev, sync.ToRev, sync.More, got, from, to, more, codes)
+	}
+}
+
+func TestTicketsSync(t *testing.T) {
+	h, st, srv := newHub(t, time.Now())
+	h.pageSize = 2
+	st.addTicket("AAAAAAAA", false)
+	st.addTicket("BBBBBBBB", true) // finished: a new gateway does not need it
+	st.addTicket("CCCCCCCC", false)
+	st.addTicket("DDDDDDDD", false)
+	st.addTicket("EEEEEEEE", false)
+
+	conn, _ := connect(t, srv, time.Now())
+	wantSync(t, conn, 0, 2, true, "AAAAAAAA")
+	// The next page comes after the ack, and the last one says there is no more.
+	write(t, conn, protocol.TicketsAck{Rev: 2})
+	wantSync(t, conn, 2, 4, true, "CCCCCCCC", "DDDDDDDD")
+	write(t, conn, protocol.TicketsAck{Rev: 4})
+	wantSync(t, conn, 4, 5, false, "EEEEEEEE")
+	write(t, conn, protocol.TicketsAck{Rev: 5})
+
+	// New tickets, and a ticket revoked after the hello, come when the site's
+	// tickets change.
+	st.addTicket("FFFFFFFF", false)
+	st.addTicket("AAAAAAAA", true)
+	h.TicketsChanged("another site")
+	h.TicketsChanged(siteID)
+	wantSync(t, conn, 5, 7, false, "FFFFFFFF", "AAAAAAAA")
+	write(t, conn, protocol.TicketsAck{Rev: 7})
+	write(t, conn, protocol.Heartbeat{})
+	if msg, err := receive(t, conn); err != nil {
+		t.Fatal(err)
+	} else if _, ok := msg.(protocol.HeartbeatAck); !ok {
+		t.Fatalf("got %#v after the last ack, want only heartbeat.ack", msg)
+	}
+	st.mu.Lock()
+	acks := st.acks
+	st.mu.Unlock()
+	if !slices.Equal(acks, []int64{2, 4, 5, 7}) {
+		t.Fatalf("acks stored %v", acks)
+	}
+
+	// A gateway with tickets already gets the finished ones too: it may have
+	// them from before.
+	conn.CloseNow()
+	conn, _ = connectRev(t, srv, time.Now(), 1)
+	wantSync(t, conn, 1, 3, true, "BBBBBBBB", "CCCCCCCC")
 }
 
 func TestSilence(t *testing.T) {

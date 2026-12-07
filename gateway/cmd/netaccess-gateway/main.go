@@ -90,6 +90,9 @@ func runGateway(args []string) error {
 	if err := sessions.Restore(); err != nil {
 		return err
 	}
+	if err := sessions.Clean(); err != nil {
+		return err
+	}
 	dnsmasqConf := filepath.Join(cfg.DataDir, "dnsmasq.conf")
 	if err := os.WriteFile(dnsmasqConf, []byte(dnsmasq.Config(cfg)), 0o644); err != nil {
 		return err
@@ -112,7 +115,7 @@ func runGateway(args []string) error {
 	go func() { errc <- srv.ListenAndServe() }()
 	go sessions.Run(ctx, 10*time.Second)
 	log.Printf("gateway running: LAN %s on %s, WAN on %s", cfg.LANAddress, cfg.LANInterface, cfg.WANInterface)
-	if err := connectController(ctx, cfg, st); err != nil {
+	if err := connectController(ctx, cfg, st, sessions); err != nil {
 		return err
 	}
 
@@ -130,7 +133,7 @@ func runGateway(args []string) error {
 
 // connectController starts the link to the controller the gateway adopted,
 // if any.
-func connectController(ctx context.Context, cfg *config.Config, st *store.Store) error {
+func connectController(ctx context.Context, cfg *config.Config, st *store.Store, sessions *session.Manager) error {
 	id, err := st.Identity()
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -151,7 +154,17 @@ func connectController(ctx context.Context, cfg *config.Config, st *store.Store)
 		return controller.State(cfg.DataDir, cfg.WANInterface, len(active))
 	}
 	revoked := func() error { return st.Revoke(time.Now()) }
-	go controller.NewClient(id, version, now, state, revoked).Run(ctx)
+	tickets := func(sync protocol.TicketsSync) error {
+		if err := st.SaveTickets(sync.Tickets, sync.ToRev); err != nil {
+			return err
+		}
+		// End at once the sessions of tickets the controller revoked.
+		if err := sessions.Tick(); err != nil {
+			log.Printf("session: %v", err)
+		}
+		return nil
+	}
+	go controller.NewClient(id, version, now, state, revoked, tickets).Run(ctx)
 	return nil
 }
 
@@ -211,10 +224,13 @@ func adopt(args []string) error {
 	if err != nil {
 		return fmt.Errorf("adopt: %w", err)
 	}
-	if err := st.SaveIdentity(id); err != nil {
+	deleted, err := st.Adopt(id)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("Adopted: this is gateway %s of site %q.\nRestart the gateway to connect: systemctl restart netaccess-gateway\n", id.GatewayID, site)
+	fmt.Printf("Adopted: this is gateway %s of site %q.\n", id.GatewayID, site)
+	fmt.Printf("Deleted the %d tickets the gateway had, and their sessions: the controller sends the tickets of its site.\n", deleted)
+	fmt.Println("Restart the gateway to connect: systemctl restart netaccess-gateway")
 	return nil
 }
 
@@ -260,7 +276,7 @@ func tickets(args []string) error {
 	if args[0] == "create" {
 		created, err := st.CreateTickets(*n, *minutes, *mb, *down, *up)
 		if err != nil {
-			return err
+			return fmt.Errorf("tickets create: %w", err)
 		}
 		for _, t := range created {
 			fmt.Println(t.Code)
@@ -277,13 +293,21 @@ func tickets(args []string) error {
 	now := time.Now()
 	for _, t := range all {
 		status := "in use"
-		switch {
-		case t.ActivatedAt.IsZero():
-			status = "new"
-		case t.Expired(now):
+		switch t.State().Refusal(now) {
+		case protocol.EndExpired:
 			status = "expired"
-		case t.QuotaExceeded():
+		case protocol.EndQuota:
 			status = "used up"
+		case protocol.EndRevoked:
+			status = "revoked"
+		case protocol.RefusedValidUntil:
+			status = "past valid_until"
+		case protocol.RefusedTimeMode:
+			status = "unknown time mode"
+		case "":
+			if t.ActivatedAt.IsZero() {
+				status = "new"
+			}
 		}
 		fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%.1f\t%s\n",
 			t.Code, t.Minutes, t.DataMB, t.DownKbps, t.UpKbps, float64(t.BytesUsed)/(1<<20), status)

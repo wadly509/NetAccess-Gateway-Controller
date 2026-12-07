@@ -87,7 +87,7 @@ tables=$(sql "SELECT string_agg(table_name, ' ' ORDER BY table_name COLLATE \"C\
 files=$(ls internal/store/migrations/*.sql | wc -l | tr -d ' ')
 applied=$(sql "SELECT count(*) FROM schema_migrations")
 [[ $applied == "$files" ]] || fail "$applied migrations recorded, want $files"
-docker logs "$ctrl" 2>&1 | grep -q "store: $files migrations applied" || fail "the log does not say $files migrations were applied"
+[[ $(docker logs "$ctrl" 2>&1) == *"store: $files migrations applied"* ]] || fail "the log does not say $files migrations were applied"
 pass "migrations on an empty database: $applied applied, tables $tables"
 
 pass "/healthz answers 200"
@@ -136,7 +136,9 @@ docker restart "$ctrl" >/dev/null
 wait_healthy
 after=$(sql "SELECT version || ' ' || applied_at FROM schema_migrations ORDER BY version")
 [[ $after == "$before" ]] || fail "schema_migrations changed across the restart: '$before' -> '$after'"
-docker logs "$ctrl" 2>&1 | grep -q "store: 0 migrations applied" || fail "after the restart the log does not say 0 migrations were applied"
+# Not "docker logs | grep -q": with pipefail, docker logs may die of SIGPIPE
+# once grep has its line, and the check fails.
+[[ $(docker logs "$ctrl" 2>&1) == *"store: 0 migrations applied"* ]] || fail "after the restart the log does not say 0 migrations were applied"
 pass "after a restart no migration ran again, and /healthz answers 200"
 
 pin2=$(docker exec "$ctrl" netaccess-controller pin)
@@ -147,6 +149,7 @@ request GET /v1/me -H "Cookie: $cookie"
 pass "after a restart the pin is the same ($pin), and the session still works"
 
 # ---- Stage 1: adoption, TLS, connection, heartbeat, revocation
+# ---- Stage 2: tickets (and a 401, which does not revoke)
 
 gw() { docker exec "$gw" "$@"; }
 client() { docker exec "$gw" ip netns exec client "$@"; }
@@ -162,6 +165,7 @@ api() {
   fi
 }
 field() { printf '%s' "$body" | jq -r "$1"; }
+audited() { sql "SELECT count(*) FROM audit_log WHERE action = '$1' AND target = '$2'"; }
 
 # start_gateway [VAR=value...] starts the gateway with the given environment,
 # in its own process group, so that stop_gateway also stops its dnsmasq, like
@@ -180,38 +184,54 @@ gateway_log_since() { gw tail -n "+$((gw_mark + 1))" /tmp/gateway.log; }
 # wait_gateway_log TEXT waits up to 30 s for TEXT in the gateway's log since the mark.
 wait_gateway_log() {
   for _ in $(seq 30); do
-    gateway_log_since | grep -qF "$1" && return 0
+    [[ $(gateway_log_since) == *"$1"* ]] && return 0
     sleep 1
   done
   return 1
 }
 adoptions() { docker logs "$ctrl" 2>&1 | grep -c 'api: adopt from' || true; }
 
-# wait_gateway ID CONDITION SECONDS waits until the jq CONDITION holds for
-# the gateway in the API, and sets $waited to the seconds it took.
-wait_gateway() {
-  local start
+# wait_until SECONDS COMMAND... runs COMMAND every second until it succeeds,
+# for up to SECONDS, and sets $waited to the seconds it took.
+wait_until() {
+  local limit=$1 start
+  shift
   start=$(date +%s)
-  while :; do
-    api GET "/v1/gateways/$1"
-    [[ $(field "$2") == true ]] && { waited=$(($(date +%s) - start)); return 0; }
-    (( $(date +%s) - start >= $3 )) && return 1
+  until "$@"; do
+    (( $(date +%s) - start >= limit )) && return 1
     sleep 1
   done
+  waited=$(($(date +%s) - start))
 }
+# wait_gateway ID CONDITION SECONDS waits until the jq CONDITION holds for
+# the gateway in the API, and sets $waited to the seconds it took.
+gateway_is() { api GET "/v1/gateways/$1"; [[ $(field "$2") == true ]]; }
+wait_gateway() { wait_until "$3" gateway_is "$1" "$2"; }
+has_ticket() { [[ $(gwdb "SELECT count(*) FROM tickets WHERE code = '$1'") == 1 ]]; }
 
-# add_gateway NAME adds a gateway to the site, and sets $gid, $code and $command.
+# add_gateway NAME [SITE] adds a gateway to the site, and sets $gid, $code and $command.
 add_gateway() {
-  api POST "/v1/sites/$site/gateways" "{\"name\": \"$1\"}"
+  api POST "/v1/sites/${2:-$site}/gateways" "{\"name\": \"$1\"}"
   [[ $status == 201 ]] || fail "add gateway $1: $status $body"
   gid=$(field .id)
   code=$(field .adoption_code)
   command=$(field .adopt_command)
 }
+# create_batch SITE PLAN COUNT [VALID_UNTIL] creates tickets, and sets $codes
+# to their codes, by rev.
+create_batch() {
+  local valid=
+  [[ -n ${4:-} ]] && valid=", \"valid_until\": \"$4\""
+  api POST "/v1/sites/$1/ticket-batches" "{\"plan_id\": \"$2\", \"count\": $3$valid}"
+  [[ $status == 201 ]] || fail "create a batch of $3 tickets: $status $body"
+  codes=($(field '.codes[]'))
+  [[ ${#codes[@]} == "$3" ]] || fail "batch of $3 tickets has ${#codes[@]} codes"
+}
 
 # login_page IP CODE logs in from the client's address IP, and prints the page.
 login_page() { client curl -s -L --interface "$1" -d "code=$2" http://10.10.0.1/login; }
 login_status() { client curl -s -o /dev/null -w '%{http_code}' --interface "$1" -d "code=$2" http://10.10.0.1/login; }
+logged_in() { client curl -s --interface "$1" http://10.10.0.1/ | grep -q "Ou konekte"; }
 
 # --init reaps the processes start_gateway detaches, so stop_gateway sees them end.
 docker run -d --init --name "$gw" --privileged --network "$net" --ip "$subnet.20" netaccess-gateway-e2e sleep infinity >/dev/null
@@ -219,10 +239,16 @@ gw bash /netns.sh || fail "network of the gateway's container"
 start_gateway
 client dhcpcd -4 -1 -t 20 eth0 >/dev/null 2>&1 || fail "the client got no DHCP lease"
 client_ip=$(client ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
-# A second address on the client, never logged in, sees the error pages.
-client ip addr add 10.10.0.51/24 dev eth0
+# More addresses on the client, which never log in, so they see the error
+# pages. They share the client's MAC: a login from one of them would end the
+# client's session ("replaced").
+for a in 51 53; do client ip addr add "10.10.0.$a/24" dev eth0; done
 gw curl -sk -m 5 -o /dev/null "https://$ctrl_ip/healthz" || fail "the gateway cannot reach the controller"
 pass "the gateway runs behind the NAT of its upstream router, reaches the controller and is not adopted; the client has $client_ip"
+
+# Before its adoption the gateway works on its own, with local tickets.
+local_codes=($(gw netaccess-gateway tickets create -n 3 -minutes 30))
+[[ $(login_status "$client_ip" "${local_codes[0]}") == 303 ]] || fail "login with a local ticket before the adoption"
 
 api POST /v1/sites '{"name": "WiFi Test"}'
 [[ $status == 201 ]] || fail "create site: $status $body"
@@ -254,6 +280,13 @@ out=$(printf 'yes\n' | docker exec -i "$gw" netaccess-gateway adopt -controller 
 stored=$(gwdb "SELECT gateway_id || ' ' || pin FROM controller")
 [[ $stored == "$gid $pin" ]] || fail "the gateway stored '$stored', want '$gid $pin'"
 pass "(3) TOFU: adopt without -pin shows the API's pin; after 'no' the controller received nothing, after 'yes' the gateway adopted and kept the pin; (2) so the code was still valid"
+
+[[ $out == *"Deleted the 3 tickets the gateway had"* ]] || fail "stage 2 (7): adopt did not say it deleted the 3 local tickets: $out"
+[[ $(gwdb "SELECT count(*) FROM tickets") == 0 && $(gwdb "SELECT count(*) FROM sessions") == 0 ]] ||
+  fail "stage 2 (7): tickets or sessions left after the adoption"
+out=$(gw netaccess-gateway tickets create 2>&1) && fail "stage 2 (7): tickets create worked on an adopted gateway: $out"
+[[ $out == *"adopted by a controller"* ]] || fail "stage 2 (7): tickets create: $out"
+pass "stage 2 (7): adopt deleted the 3 local tickets and their session, and tickets create is refused"
 
 out=$(gw netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code1" -pin "$pin" 2>&1) &&
   fail "the same code adopted twice: $out"
@@ -296,6 +329,63 @@ wait_healthy
 wait_gateway "$g3" .online 70 || fail "(7) the gateway is not online 70 s after the controller restarted"
 pass "(7) after the controller restarted, the gateway is online again within $(($(date +%s) - restarted)) s"
 
+# Stage 2 (1): a plan, and 10 tickets that reach the gateway at once.
+api POST /v1/plans '{"name": "1 è", "minutes": 60, "down_kbps": 1000, "up_kbps": 500, "price_htg": 25}'
+[[ $status == 201 && $(field .time_mode) == continuous && $(field .idle_pause_minutes) == 5 &&
+   $(field .idle_threshold_kb_per_min) == 20 ]] || fail "stage 2 (1): create plan: $status $body"
+plan=$(field .id)
+create_batch "$site" "$plan" 10
+ten=("${codes[@]}")
+wait_until 10 has_ticket "${ten[9]}" || fail "stage 2 (1): the 10 tickets did not reach the gateway"
+lower=$(printf '%s' "${ten[0]}" | tr 'A-Z' 'a-z')
+[[ $(login_status "$client_ip" "$lower") == 303 ]] || fail "stage 2 (1): login with ${lower}"
+logged_in "$client_ip" || fail "stage 2 (1): the portal does not show the session"
+class=$(printf '1:%x' "${client_ip##*.}")
+gw tc class show dev lan0 classid "$class" | grep -q "rate 1Mbit" || fail "stage 2 (1): download class: $(gw tc class show dev lan0)"
+gw tc class show dev wan0 classid "$class" | grep -q "rate 500Kbit" || fail "stage 2 (1): upload class: $(gw tc class show dev wan0)"
+batch_audits=$(sql "SELECT count(*) FROM audit_log WHERE action = 'ticket_batch.create'")
+[[ $(audited plan.create "plan:$plan") == 1 && $batch_audits == 1 ]] || fail "stage 2 (1): audit_log lacks plan.create or ticket_batch.create"
+pass "stage 2 (1): a plan and a batch of 10 tickets from the API; the gateway had them within ${waited} s, a client logged in with $lower (lower case) and got the plan's 1000/500 kbit/s; audit_log has plan.create and ticket_batch.create"
+
+# Stage 2 (6) starts: a ticket valid for 30 s.
+short_until=$(docker exec "$ctrl" date -u -d '+30 seconds' +%Y-%m-%dT%H:%M:%SZ)
+short_created=$(date +%s)
+create_batch "$site" "$plan" 1 "$short_until"
+short=${codes[0]}
+wait_until 10 has_ticket "$short" || fail "stage 2 (6): the 30-second ticket did not reach the gateway"
+
+api PATCH "/v1/plans/$plan" '{"price_htg": 30}'
+[[ $status == 200 && $(field .price_htg) == 30 ]] || fail "stage 2 (2): change the price: $status $body"
+api GET "/v1/tickets/${ten[1]}"
+[[ $status == 200 && $(field .price_htg) == 25 ]] || fail "stage 2 (2): ticket after the price change: $status $body"
+[[ $(audited plan.update "plan:$plan") == 1 ]] || fail "stage 2 (2): no plan.update in audit_log"
+pass "stage 2 (2): after the plan's price went from 25 to 30 HTG, its tickets keep 25 HTG"
+
+mark_gateway_log
+create_batch "$site" "$plan" 5000
+want_rev=5011
+wait_gateway "$g3" ".tickets_rev == $want_rev and .site_tickets_rev == $want_rev" 60 ||
+  fail "stage 2 (3): the gateway's tickets_rev is not $want_rev 60 s after the batch: $body"
+[[ $(gwdb "SELECT tickets_rev FROM controller") == "$want_rev" && $(gwdb "SELECT count(*) FROM tickets") == 5011 ]] ||
+  fail "stage 2 (3): the gateway's database has tickets_rev $(gwdb "SELECT tickets_rev FROM controller") and $(gwdb "SELECT count(*) FROM tickets") tickets"
+pages=$(gateway_log_since | grep -c "controller: 1000 tickets stored" || true)
+[[ $pages == 5 ]] || fail "stage 2 (3): $pages pages of 1000 tickets, want 5"
+pass "stage 2 (3): 5000 tickets reached the gateway in 5 pages of 1000 within ${waited} s; its tickets_rev is the site's ($want_rev)"
+
+wait_for=$(( short_created + 40 - $(date +%s) ))
+(( wait_for > 0 )) && sleep "$wait_for"
+login_page 10.10.0.51 "$short" | grep -q "Tikè sa a pa valid ankò." || fail "stage 2 (6): the ticket past its valid_until was not refused"
+pass "stage 2 (6): 40 s after a batch valid for 30 s, its ticket gets \"Tikè sa a pa valid ankò.\""
+
+api POST "/v1/tickets/${ten[0]}/revoke"
+[[ $status == 200 ]] || fail "stage 2 (5): revoke: $status $body"
+revoked_session() { [[ $(gwdb "SELECT count(*) FROM sessions WHERE ticket_code = '${ten[0]}' AND end_reason = 'revoked'") == 1 ]]; }
+wait_until 15 revoked_session || fail "stage 2 (5): the session did not end with 'revoked' within 15 s"
+logged_in "$client_ip" && fail "stage 2 (5): the portal still shows the session"
+login_page "$client_ip" "${ten[0]}" | grep -q "Tikè sa a anile." || fail "stage 2 (5): a new login with the revoked ticket"
+[[ $(audited ticket.revoke "ticket:${ten[0]}") == 1 ]] || fail "stage 2 (5): no ticket.revoke in audit_log"
+pass "stage 2 (5): after the API revoked the ticket in use, its session ended within ${waited} s (revoked), the client is back on the portal, a new login gets \"Tikè sa a anile.\", and audit_log has ticket.revoke"
+
 # A fake controller at the same address: the same software with another key.
 key_dir=/var/lib/netaccess-controller
 docker exec "$ctrl" sh -c "cd $key_dir && mv tls.key tls.key.real && rm tls.crt"
@@ -308,16 +398,15 @@ wait_gateway_log "pin mismatch: the controller's key has pin $fake, expected $pi
   fail "(4) the gateway's log does not show the pin mismatch"
 api GET "/v1/gateways/$g3"
 [[ $(field .online) == false ]] || fail "(4) the gateway is online with the fake controller"
-ticket=$(gw netaccess-gateway tickets create -minutes 30)
-[[ $(login_status "$client_ip" "$ticket") == 303 ]] || fail "(4) local login while the controller has another key"
-client curl -s http://10.10.0.1/ | grep -q "Ou konekte" || fail "(4) the portal does not show the session"
+[[ $(login_status "$client_ip" "${ten[2]}") == 303 ]] || fail "(4) login while the controller has another key"
+logged_in "$client_ip" || fail "(4) the portal does not show the session"
 docker exec "$ctrl" sh -c "cd $key_dir && mv tls.key.real tls.key && rm tls.crt"
 docker restart "$ctrl" >/dev/null
 restarted=$(date +%s)
 wait_healthy
 [[ $(docker exec "$ctrl" netaccess-controller pin) == "$pin" ]] || fail "(4) the real key did not come back"
 wait_gateway "$g3" .online 70 || fail "(4) the gateway is not online 70 s after the real key came back"
-pass "(4) with another key at the controller's address, the gateway refuses to connect, logs the pin mismatch and stays offline while local logins go on; with the real key it is online again within $(($(date +%s) - restarted)) s"
+pass "(4) with another key at the controller's address, the gateway refuses to connect, logs the pin mismatch and stays offline while logins go on; with the real key it is online again within $(($(date +%s) - restarted)) s"
 
 upstream nft add table ip e2e_block
 upstream nft add chain ip e2e_block forward '{ type filter hook forward priority 0; }'
@@ -325,11 +414,17 @@ upstream nft add rule ip e2e_block forward ip daddr "$ctrl_ip" drop
 upstream nft add rule ip e2e_block forward ip saddr "$ctrl_ip" drop
 wait_gateway "$g3" '.online | not' 100 || fail "(8) the gateway is still online 100 s after upstream blocked the controller"
 offline_after=$waited
-ticket=$(gw netaccess-gateway tickets create -minutes 30)
-[[ $(login_status "$client_ip" "$ticket") == 303 ]] || fail "(8) local login while the controller is blocked"
+[[ $(login_status "$client_ip" "${ten[3]}") == 303 ]] || fail "(8) login while the controller is blocked"
+create_batch "$site" "$plan" 1
+late=${codes[0]}
+login_page 10.10.0.51 "$late" | grep -q "Kòd sa a pa bon." || fail "stage 2 (4): a ticket made while the controller is blocked works already"
 upstream nft delete table ip e2e_block
 wait_gateway "$g3" .online 100 || fail "(8) the gateway is not online 100 s after upstream unblocked the controller"
-pass "(8) blocked by upstream, the gateway is offline after ${offline_after} s and local logins go on; unblocked, it is online again after ${waited} s"
+online_after=$waited
+wait_until 10 has_ticket "$late" || fail "stage 2 (4): the ticket made while blocked is not on the gateway 10 s after it reconnected"
+[[ $(login_status "$client_ip" "$late") == 303 ]] || fail "stage 2 (4): login with the ticket made while blocked"
+pass "(8) blocked by upstream, the gateway is offline after ${offline_after} s and logins go on; unblocked, it is online again after ${online_after} s"
+pass "stage 2 (4): a ticket the API made while the controller was blocked works ${waited} s after the gateway reconnected"
 
 mark_gateway_log
 stop_gateway
@@ -348,25 +443,42 @@ connections=$(gateway_log_since | grep -c "controller: connected to" || true)
 [[ $connections == 1 ]] || fail "the gateway connected $connections times in 35 s, want 1"
 pass "a gateway whose clock is a year behind (NETACCESS_CLOCK_OFFSET=-8760h) connects with its pin (clock_skew_ms $skew); its WebSocket outlives the server's 30 s ReadTimeout, with heartbeats every 30 s"
 
+# A controller restored from a backup older than the adoption does not know
+# the gateway: it answers 401, which does not revoke the gateway. The gateway
+# restarts with its clock right again.
+mark_gateway_log
+stop_gateway
+sql "CREATE TABLE gateway_backup AS SELECT * FROM gateways WHERE id = '$g3'; DELETE FROM gateways WHERE id = '$g3'" >/dev/null
+docker restart "$ctrl" >/dev/null
+wait_healthy
+start_gateway
+wait_gateway_log "the controller does not know this gateway's token (HTTP 401)" || fail "401: the gateway's log does not show the 401"
+[[ $(gateway_log_since) == *"connecting again in 1h0m0s"* ]] || fail "401: the gateway does not wait an hour: $(gateway_log_since | tail -5)"
+[[ $(gwdb "SELECT token IS NOT NULL AND revoked_at IS NULL FROM controller") == 1 ]] || fail "401: the gateway dropped its token"
+[[ $(login_status "$client_ip" "${ten[4]}") == 303 ]] || fail "401: login with a ticket the gateway has"
+logged_in "$client_ip" || fail "401: the portal does not show the session"
+sql "INSERT INTO gateways SELECT * FROM gateway_backup; DROP TABLE gateway_backup" >/dev/null
+stop_gateway
+start_gateway
+wait_gateway "$g3" .online 10 || fail "401: the gateway is not online once the controller knows it again"
+pass "401: a controller that lost the gateway's row answers 401; the gateway keeps its token and tickets, logins go on, it tries again every hour, and it is back online once the row is restored"
+
 token=$(gwdb "SELECT token FROM controller")
 mark_gateway_log
 api POST "/v1/gateways/$g3/revoke"
 [[ $status == 200 && $(field .status) == revoked ]] || fail "(9) revoke: $status $body"
-wait_gateway_log "the controller revoked this gateway (close code 4001)" || fail "(9) the gateway's log does not show close code 4001"
+wait_gateway_log "the controller revoked this gateway" || fail "(9) the gateway's log does not show the revocation"
 [[ $(gwdb "SELECT token IS NULL AND revoked_at IS NOT NULL FROM controller") == 1 ]] || fail "(9) the gateway kept its token"
-got=$(gw curl -sk -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "https://$ctrl_ip/v1/gateway/ws")
-[[ $got == 401 ]] || fail "(9) connecting with the revoked token: $got, want 401"
-client curl -s http://10.10.0.1/ | grep -q "Ou konekte" || fail "(9) the active session ended"
-ticket=$(gw netaccess-gateway tickets create -minutes 30)
-login_page 10.10.0.51 "$ticket" | grep -q "Gateway sa a pa aktive." || fail "(9) a new login was not refused"
-[[ $(sql "SELECT count(*) FROM audit_log WHERE action = 'gateway.revoke' AND target = 'gateway:$g3'") == 1 ]] ||
-  fail "(9) no gateway.revoke in audit_log"
+[[ $(gwdb "SELECT count(*) FROM tickets WHERE activated_at IS NULL") == 0 ]] || fail "(9) the gateway kept tickets no one used"
+logged_in "$client_ip" || fail "(9) the active session ended"
+login_page 10.10.0.51 "${ten[5]}" | grep -q "Gateway sa a pa aktive." || fail "(9) a new login was not refused"
+[[ $(audited gateway.revoke "gateway:$g3") == 1 ]] || fail "(9) no gateway.revoke in audit_log"
 mark_gateway_log
 stop_gateway
 start_gateway
 wait_gateway_log "this gateway was revoked" || fail "(9) after a restart the gateway forgot it was revoked"
-login_page 10.10.0.51 "$ticket" | grep -q "Gateway sa a pa aktive." || fail "(9) a new login was accepted after a restart"
-pass "(9) after Revoke the connection closes with 4001, the old token gets 401, the active session goes on, new logins get \"Gateway sa a pa aktive.\" (also after a restart), and audit_log has gateway.revoke"
+login_page 10.10.0.51 "${ten[5]}" | grep -q "Gateway sa a pa aktive." || fail "(9) a new login was accepted after a restart"
+pass "(9) after Revoke the gateway gets error revoked and close 4001, drops its token and its unused tickets, the active session goes on, new logins get \"Gateway sa a pa aktive.\" (also after a restart), and audit_log has gateway.revoke"
 
 # Cloud mode: a certificate from a test CA, which the gateway trusts through
 # SSL_CERT_FILE. With "tls": "self", the controller serves the certificate it
@@ -385,15 +497,67 @@ issuer=$(docker exec "$ctrl" sh -c 'openssl s_client -connect localhost:443 </de
 [[ $issuer == *"NetAccess Test CA"* ]] || fail "(5) the controller serves a certificate from '$issuer'"
 docker exec "$ctrl" cat /tmp/ca/ca.pem | docker exec -i "$gw" sh -c 'cat >/ca.pem'
 add_gateway "Gateway 4"
+g4=$gid
 out=$(docker exec "$gw" env SSL_CERT_FILE=/ca.pem netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code" </dev/null 2>&1) ||
   fail "(5) adopt without a pin from a controller with a CA certificate: $out"
 [[ $out == *Adopted* && $out != *"pin is"* ]] || fail "(5) adopt asked about the pin: $out"
-[[ $(gwdb "SELECT gateway_id || ' [' || pin || ']' FROM controller") == "$gid []" ]] || fail "(5) the gateway stored a pin"
+[[ $(gwdb "SELECT gateway_id || ' [' || pin || ']' FROM controller") == "$g4 []" ]] || fail "(5) the gateway stored a pin"
+stop_gateway
+start_gateway SSL_CERT_FILE=/ca.pem
+wait_gateway "$g4" ".online and .tickets_rev == .site_tickets_rev" 30 || fail "(5) the gateway is not online and synced 30 s after its restart: $body"
+# The site's 5012 tickets, but the revoked one and the one past its valid_until.
+[[ $(gwdb "SELECT count(*) FROM tickets") == 5010 ]] || fail "(5) the new gateway has $(gwdb "SELECT count(*) FROM tickets") tickets, want 5010"
+[[ $(login_status "$client_ip" "${ten[5]}") == 303 ]] || fail "(5) logins are still refused after a new adoption"
+pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online and has the site's 5010 unfinished tickets in ${waited} s, and logins work again"
+
+# A gateway offline when it is revoked learns it when it connects again.
+mark_gateway_log
+stop_gateway
+api POST "/v1/gateways/$g4/revoke"
+[[ $status == 200 ]] || fail "revoke the offline gateway: $status $body"
+start_gateway SSL_CERT_FILE=/ca.pem
+wait_gateway_log 'the controller revoked this gateway (error "gateway revoked")' || fail "the offline gateway did not learn it was revoked"
+[[ $(gwdb "SELECT token IS NULL FROM controller") == 1 ]] || fail "the gateway revoked offline kept its token"
+login_page 10.10.0.53 "${ten[6]}" | grep -q "Gateway sa a pa aktive." || fail "the gateway revoked offline accepts new logins"
+pass "a gateway revoked while offline gets error revoked (and close 4001), not a 401, when it connects again, and refuses new logins"
+
+# Stage 2 (8): a new gateway gets only the tickets that are not finished.
+api POST /v1/sites '{"name": "WiFi Test 2"}'
+[[ $status == 201 ]] || fail "stage 2 (8): create site: $status $body"
+site2=$(field .id)
+api POST /v1/plans '{"name": "100 MB", "minutes": 60, "data_mb": 100}'
+[[ $status == 201 ]] || fail "stage 2 (8): create plan: $status $body"
+create_batch "$site2" "$(field .id)" 100
+hundred=("${codes[@]}")
+for i in $(seq 0 19); do
+  api POST "/v1/tickets/${hundred[$i]}/revoke"
+  [[ $status == 200 ]] || fail "stage 2 (8): revoke ${hundred[$i]}: $status $body"
+done
+used_up=$(printf "'%s'," "${hundred[@]:20:20}")
+sql "UPDATE tickets SET activated_at = now(), bytes_used = 100 * 1048576 WHERE code IN (${used_up%,})" >/dev/null
+add_gateway "Gateway 5" "$site2"
+g5=$gid
+out=$(docker exec "$gw" env SSL_CERT_FILE=/ca.pem netaccess-gateway adopt -controller "https://$ctrl_ip" -code "$code" </dev/null 2>&1) ||
+  fail "stage 2 (8): adopt: $out"
+stop_gateway
+start_gateway SSL_CERT_FILE=/ca.pem
+wait_gateway "$g5" ".online and .tickets_rev == .site_tickets_rev" 30 || fail "stage 2 (8): the new gateway is not online and synced: $body"
+[[ $(gwdb "SELECT count(*) FROM tickets") == 60 ]] || fail "stage 2 (8): the new gateway has $(gwdb "SELECT count(*) FROM tickets") tickets, want 60"
+finished=$(printf "'%s'," "${hundred[@]:0:40}")
+[[ $(gwdb "SELECT count(*) FROM tickets WHERE code IN (${finished%,})") == 0 ]] || fail "stage 2 (8): the new gateway got finished tickets"
+pass "stage 2 (8): of a site's 100 tickets, 20 revoked and 20 used up, a new gateway got exactly the 60 others"
+
+# Stage 2 (9): the gateway deletes tickets finished for more than 30 days.
+old=${hundred[40]} recent=${hundred[41]}
+day=86400
+gwdb "UPDATE tickets SET activated_at = unixepoch() - 40 * $day, finished_at = unixepoch() - 31 * $day WHERE code = '$old';
+  UPDATE tickets SET activated_at = unixepoch() - 40 * $day, finished_at = unixepoch() - 29 * $day WHERE code = '$recent'"
 mark_gateway_log
 stop_gateway
 start_gateway SSL_CERT_FILE=/ca.pem
-wait_gateway "$gid" .online 10 || fail "(5) the gateway is not online 10 s after its restart"
-[[ $(login_status 10.10.0.51 "$ticket") == 303 ]] || fail "(5) logins are still refused after a new adoption"
-pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online in ${waited} s, and logins work again"
+wait_gateway_log "deleted 1 tickets finished for more than" || fail "stage 2 (9): the gateway did not delete the old ticket"
+login_page 10.10.0.53 "$old" | grep -q "Kòd sa a pa bon." || fail "stage 2 (9): the ticket finished 31 days ago is still known"
+login_page 10.10.0.53 "$recent" | grep -q "Tikè sa a ekspire." || fail "stage 2 (9): the ticket finished 29 days ago"
+pass "stage 2 (9): after a restart, the ticket finished 31 days ago is gone (\"Kòd sa a pa bon.\"), the one finished 29 days ago is still there (\"Tikè sa a ekspire.\")"
 
 echo "ALL PASSED"

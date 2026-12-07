@@ -102,6 +102,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
 		s.render(w, ip, "Tikè sa a ekspire.")
 	case errors.Is(err, session.ErrQuotaExceeded):
 		s.render(w, ip, "Tikè sa a fin itilize tout done li.")
+	case errors.Is(err, session.ErrTicketRevoked):
+		s.render(w, ip, "Tikè sa a anile.")
+	case errors.Is(err, session.ErrTicketNotValid):
+		s.render(w, ip, "Tikè sa a pa valid ankò.")
 	case errors.Is(err, session.ErrGatewayRevoked):
 		s.render(w, ip, "Gateway sa a pa aktive.")
 	default:
