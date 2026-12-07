@@ -101,6 +101,7 @@ func runController(args []string) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
+	go deleteOldSessions(ctx, st)
 	log.Printf("controller running on %s", cfg.Listen)
 
 	select {
@@ -150,6 +151,25 @@ func controllerURL(cfg *config.Config) string {
 		host = net.JoinHostPort(host, port)
 	}
 	return "https://" + host
+}
+
+// deleteOldSessions applies the retention of sessions (decision K9) at start,
+// then every day, until ctx is done.
+func deleteOldSessions(ctx context.Context, st *store.Store) {
+	for {
+		n, err := st.DeleteOldSessions(ctx, time.Now())
+		switch {
+		case err != nil && ctx.Err() == nil:
+			log.Printf("store: retention: %v", err)
+		case n > 0:
+			log.Printf("store: deleted %d sessions ended more than 90 days ago, of finished tickets", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(24 * time.Hour):
+		}
+	}
 }
 
 // openStore connects to the database and brings its schema up to date.

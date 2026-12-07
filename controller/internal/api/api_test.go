@@ -24,7 +24,9 @@ type fakeStore struct {
 	gateways map[string]*fakeGateway  // by ID
 	plans    map[string]store.Plan    // by ID
 	tickets  map[string]*store.Ticket // by code
-	audit    []string                 // actions
+	// Sessions of each ticket, by code.
+	ticketSessions map[string][]store.Session
+	audit          []string // actions
 }
 
 type fakeGateway struct {
@@ -176,6 +178,13 @@ func (f *fakeStore) RevokeTicket(_ context.Context, _ store.User, code string, n
 	t.RevokedAt = &now
 	f.audit = append(f.audit, "ticket.revoke")
 	return *t, nil
+}
+
+func (f *fakeStore) TicketSessions(_ context.Context, _, code string) ([]store.Session, error) {
+	if _, ok := f.tickets[code]; !ok {
+		return nil, store.ErrNotFound
+	}
+	return f.ticketSessions[code], nil
 }
 
 type fakeHub struct {

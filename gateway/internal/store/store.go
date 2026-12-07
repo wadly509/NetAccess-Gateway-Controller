@@ -4,7 +4,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -71,6 +73,19 @@ var migrations = []string{
 	ALTER TABLE tickets ADD COLUMN seconds_elsewhere INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE tickets ADD COLUMN replaced_at INTEGER;
 	ALTER TABLE tickets ADD COLUMN finished_at INTEGER; -- first seen finished`,
+	// 2: session reports (sections 3.5 and 4.6). Without AUTOINCREMENT, an
+	// empty outbox could give a seq again, which the controller would skip.
+	`CREATE TABLE outbox (
+		seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+		type       TEXT NOT NULL,
+		data       TEXT NOT NULL, -- JSON
+		created_at INTEGER NOT NULL
+	);
+	ALTER TABLE sessions ADD COLUMN uid TEXT; -- random UUID, the session's ID for the controller
+	ALTER TABLE sessions ADD COLUMN seconds INTEGER NOT NULL DEFAULT 0; -- connected time
+	UPDATE sessions SET uid = lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' ||
+		substr(hex(randomblob(2)), 2) || '-' || substr('89ab', 1 + abs(random()) % 4, 1) ||
+		substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)));`,
 }
 
 // Ticket is a prepaid access code. Its time starts at the first login.
@@ -113,10 +128,12 @@ func (t Ticket) State() protocol.TicketState {
 // Session is one device's use of a ticket.
 type Session struct {
 	ID         int64
+	UID        string // random UUID, the session's ID for the controller
 	TicketCode string
 	MAC        string
 	IP         string
 	StartedAt  time.Time
+	Seconds    int64 // connected time
 	BytesUp    int64
 	BytesDown  int64
 }
@@ -270,9 +287,13 @@ func (s *Store) SaveTickets(tickets []protocol.Ticket, rev int64) error {
 }
 
 // Clean notes when it first sees each ticket finished, and deletes the
-// tickets finished for longer than keep, with their sessions (section 4.8).
-// The reports of those sessions are with the controller already. It returns
-// how many tickets it deleted.
+// tickets finished for longer than keep whose valid_until passed, with their
+// sessions (section 4.8). Before valid_until, the controller may send a
+// ticket again, for example with a new rev from another gateway's report: it
+// would come back with the data and time counted here at zero, and could
+// open sessions again. The reports of the deleted sessions are in the
+// outbox, or with the controller already. It returns how many tickets it
+// deleted.
 func (s *Store) Clean(now time.Time, keep time.Duration) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -303,14 +324,15 @@ func (s *Store) Clean(now time.Time, keep time.Duration) (int64, error) {
 			return 0, err
 		}
 	}
-	// A session still active keeps its ticket until it ends.
-	const old = `SELECT code FROM tickets WHERE finished_at < ?
+	// A session still active keeps its ticket until it ends. The gateway's
+	// own tickets have no valid_until: no controller sends them again.
+	const old = `SELECT code FROM tickets WHERE finished_at < ? AND (valid_until IS NULL OR valid_until < ?)
 		AND code NOT IN (SELECT ticket_code FROM sessions WHERE ended_at IS NULL)`
 	cutoff := now.Add(-keep).Unix()
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE ticket_code IN (`+old+`)`, cutoff); err != nil {
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE ticket_code IN (`+old+`)`, cutoff, now.Unix()); err != nil {
 		return 0, err
 	}
-	res, err := tx.Exec(`DELETE FROM tickets WHERE code IN (`+old+`)`, cutoff)
+	res, err := tx.Exec(`DELETE FROM tickets WHERE code IN (`+old+`)`, cutoff, now.Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -350,7 +372,8 @@ func (s *Store) Tickets() ([]Ticket, error) {
 
 // ActiveSessions returns the sessions that have not ended.
 func (s *Store) ActiveSessions() ([]Session, error) {
-	rows, err := s.db.Query(`SELECT id, ticket_code, mac, ip, started_at, bytes_up, bytes_down FROM sessions WHERE ended_at IS NULL ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id, uid, ticket_code, mac, ip, started_at, seconds, bytes_up, bytes_down
+		FROM sessions WHERE ended_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +382,8 @@ func (s *Store) ActiveSessions() ([]Session, error) {
 	for rows.Next() {
 		var sess Session
 		var started int64
-		if err := rows.Scan(&sess.ID, &sess.TicketCode, &sess.MAC, &sess.IP, &started, &sess.BytesUp, &sess.BytesDown); err != nil {
+		if err := rows.Scan(&sess.ID, &sess.UID, &sess.TicketCode, &sess.MAC, &sess.IP, &started, &sess.Seconds,
+			&sess.BytesUp, &sess.BytesDown); err != nil {
 			return nil, err
 		}
 		sess.StartedAt = time.Unix(started, 0)
@@ -368,7 +392,8 @@ func (s *Store) ActiveSessions() ([]Session, error) {
 	return sessions, rows.Err()
 }
 
-// StartSession records a new session and starts the ticket's clock if this is its first use.
+// StartSession records a new session and starts the ticket's clock if this
+// is its first use. Its report goes into the outbox in the same transaction.
 func (s *Store) StartSession(sess Session) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -379,8 +404,9 @@ func (s *Store) StartSession(sess Session) (int64, error) {
 		sess.StartedAt.Unix(), sess.TicketCode); err != nil {
 		return 0, err
 	}
-	res, err := tx.Exec(`INSERT INTO sessions (ticket_code, mac, ip, started_at) VALUES (?, ?, ?, ?)`,
-		sess.TicketCode, sess.MAC, sess.IP, sess.StartedAt.Unix())
+	uid := newUUID()
+	res, err := tx.Exec(`INSERT INTO sessions (uid, ticket_code, mac, ip, started_at) VALUES (?, ?, ?, ?, ?)`,
+		uid, sess.TicketCode, sess.MAC, sess.IP, sess.StartedAt.Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -388,23 +414,123 @@ func (s *Store) StartSession(sess Session) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	report := protocol.Session{ID: uid, TicketCode: sess.TicketCode, MAC: sess.MAC, IP: sess.IP, StartedAt: time.Unix(sess.StartedAt.Unix(), 0)}
+	if err := addReport(tx, protocol.EventStart, report, sess.StartedAt); err != nil {
+		return 0, err
+	}
 	return id, tx.Commit()
 }
 
-// EndSession marks a session as ended.
-func (s *Store) EndSession(id int64, at time.Time, reason string) error {
-	_, err := s.db.Exec(`UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ?`, at.Unix(), reason, id)
-	return err
-}
-
-// AddUsage adds traffic to a session and to its ticket.
-func (s *Store) AddUsage(sess Session, up, down int64) error {
+// EndSession marks a session as ended, after seconds more of connected time.
+// Its report goes into the outbox in the same transaction.
+func (s *Store) EndSession(id int64, at time.Time, reason string, seconds int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE sessions SET bytes_up = bytes_up + ?, bytes_down = bytes_down + ? WHERE id = ?`, up, down, sess.ID); err != nil {
+	var r protocol.Session
+	var started int64
+	err = tx.QueryRow(`UPDATE sessions SET ended_at = ?, end_reason = ?, seconds = seconds + ? WHERE id = ?
+		RETURNING uid, ticket_code, mac, ip, started_at, seconds, bytes_up, bytes_down`, at.Unix(), reason, seconds, id).
+		Scan(&r.ID, &r.TicketCode, &r.MAC, &r.IP, &started, &r.Seconds, &r.BytesUp, &r.BytesDown)
+	if err != nil {
+		return err
+	}
+	ended := time.Unix(at.Unix(), 0)
+	r.StartedAt, r.EndedAt, r.EndReason = time.Unix(started, 0), &ended, reason
+	if err := addReport(tx, protocol.EventEnd, r, at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// addReport adds a session.report to the outbox. A gateway on its own, or
+// revoked, reports to no controller.
+func addReport(tx *sql.Tx, event string, sess protocol.Session, now time.Time) error {
+	var reports bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM controller WHERE revoked_at IS NULL)`).Scan(&reports); err != nil || !reports {
+		return err
+	}
+	data, err := json.Marshal(protocol.SessionReport{Event: event, Session: sess})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO outbox (type, data, created_at) VALUES (?, ?, ?)`, protocol.TypeSessionReport, data, now.Unix())
+	return err
+}
+
+// Outbox returns up to limit session reports after seq, in order.
+func (s *Store) Outbox(after int64, limit int) ([]protocol.SessionReport, error) {
+	rows, err := s.db.Query(`SELECT seq, data FROM outbox WHERE seq > ? ORDER BY seq LIMIT ?`, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var reports []protocol.SessionReport
+	for rows.Next() {
+		var seq int64
+		var data []byte
+		if err := rows.Scan(&seq, &data); err != nil {
+			return nil, err
+		}
+		var r protocol.SessionReport
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, fmt.Errorf("outbox event %d: %w", seq, err)
+		}
+		r.Seq = seq
+		reports = append(reports, r)
+	}
+	return reports, rows.Err()
+}
+
+// AckOutbox deletes the events up to upto, which the controller stored.
+func (s *Store) AckOutbox(upto int64) error {
+	_, err := s.db.Exec(`DELETE FROM outbox WHERE seq <= ?`, upto)
+	return err
+}
+
+// ResumeOutbox deletes the events up to lastEventSeq, the last one the
+// controller stored, and makes the next event's seq greater than it: after
+// the gateway's database came back from an old backup, the controller would
+// skip new events with seqs it already has (section 3.5).
+func (s *Store) ResumeOutbox(lastEventSeq int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM outbox WHERE seq <= ?1`,
+		`INSERT INTO sqlite_sequence (name, seq) SELECT 'outbox', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'outbox')`,
+		`UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'outbox'`,
+	} {
+		if _, err := tx.Exec(q, lastEventSeq); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// newUUID returns a random (version 4) UUID.
+func newUUID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// AddUsage adds traffic and connected time to a session, and the traffic to
+// its ticket.
+func (s *Store) AddUsage(sess Session, up, down, seconds int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE sessions SET bytes_up = bytes_up + ?, bytes_down = bytes_down + ?, seconds = seconds + ? WHERE id = ?`,
+		up, down, seconds, sess.ID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE tickets SET bytes_used = bytes_used + ? WHERE code = ?`, up+down, sess.TicketCode); err != nil {
@@ -456,7 +582,8 @@ func (s *Store) Adopt(id Identity) (int, error) {
 	if err := tx.QueryRow(`SELECT count(*) FROM tickets`).Scan(&n); err != nil {
 		return 0, err
 	}
-	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM tickets`} {
+	// The outbox holds reports of the previous identity's sessions.
+	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM tickets`, `DELETE FROM outbox`} {
 		if _, err := tx.Exec(q); err != nil {
 			return 0, err
 		}

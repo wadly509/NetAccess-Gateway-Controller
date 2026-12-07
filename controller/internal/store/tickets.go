@@ -233,15 +233,31 @@ const ticketColumns = `t.code, t.site_id::text, t.batch_id::text, t.time_mode, t
 	t.idle_threshold_kb_per_min, t.data_mb, t.down_kbps, t.up_kbps, t.price_htg, t.valid_until,
 	t.activated_at, t.bytes_used, t.seconds_used, t.revoked_at, t.rev, t.created_at`
 
+// fields are where the columns of ticketColumns go.
+func (t *Ticket) fields() []any {
+	return []any{&t.Code, &t.SiteID, &t.BatchID, &t.TimeMode, &t.Minutes, &t.IdlePauseMinutes,
+		&t.IdleThresholdKBPerMin, &t.DataMB, &t.DownKbps, &t.UpKbps, &t.PriceHTG, &t.ValidUntil,
+		&t.ActivatedAt, &t.BytesUsed, &t.SecondsUsed, &t.RevokedAt, &t.Rev, &t.CreatedAt}
+}
+
 func scanTicket(row pgx.Row) (Ticket, error) {
 	var t Ticket
-	err := row.Scan(&t.Code, &t.SiteID, &t.BatchID, &t.TimeMode, &t.Minutes, &t.IdlePauseMinutes,
-		&t.IdleThresholdKBPerMin, &t.DataMB, &t.DownKbps, &t.UpKbps, &t.PriceHTG, &t.ValidUntil,
-		&t.ActivatedAt, &t.BytesUsed, &t.SecondsUsed, &t.RevokedAt, &t.Rev, &t.CreatedAt)
+	err := row.Scan(t.fields()...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Ticket{}, ErrNotFound
 	}
 	return t, err
+}
+
+// state returns what decides whether the ticket is finished, with its use
+// on every gateway.
+func (t Ticket) state() protocol.TicketState {
+	st := protocol.TicketState{TimeMode: t.TimeMode, Minutes: t.Minutes, DataMB: t.DataMB, ValidUntil: t.ValidUntil,
+		Revoked: t.RevokedAt != nil, BytesUsed: t.BytesUsed, SecondsUsed: t.SecondsUsed}
+	if t.ActivatedAt != nil {
+		st.ActivatedAt = *t.ActivatedAt
+	}
+	return st
 }
 
 // Ticket returns the ticket of the organization with the given code, or
@@ -297,34 +313,34 @@ type SyncTicket struct {
 }
 
 // TicketsPage returns up to limit tickets of the site whose rev is above
-// afterRev, by rev.
-func (s *Store) TicketsPage(ctx context.Context, siteID string, afterRev int64, limit int) ([]SyncTicket, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+ticketColumns+` FROM tickets t
-		WHERE t.site_id = $1::uuid AND t.rev > $2 ORDER BY t.rev LIMIT $3`, siteID, afterRev, limit)
+// afterRev, by rev, as the gateway gatewayID gets them: with the use of each
+// ticket on the site's other gateways, and their latest login (section 4.4).
+func (s *Store) TicketsPage(ctx context.Context, siteID, gatewayID string, afterRev int64, limit int) ([]SyncTicket, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+ticketColumns+`, coalesce(o.bytes, 0), coalesce(o.seconds, 0), o.last_started
+		FROM tickets t LEFT JOIN LATERAL (
+			SELECT sum(s.bytes_up + s.bytes_down)::bigint AS bytes, sum(s.seconds)::bigint AS seconds, max(s.started_at) AS last_started
+			FROM sessions s WHERE s.ticket_id = t.id AND s.gateway_id <> $4::uuid) o ON true
+		WHERE t.site_id = $1::uuid AND t.rev > $2 ORDER BY t.rev LIMIT $3`, siteID, afterRev, limit, gatewayID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (SyncTicket, error) {
-		t, err := scanTicket(row)
-		if err != nil {
+		var t Ticket
+		var bytesElsewhere, secondsElsewhere int64
+		var replacedAt *time.Time
+		if err := row.Scan(append(t.fields(), &bytesElsewhere, &secondsElsewhere, &replacedAt)...); err != nil {
 			return SyncTicket{}, err
 		}
-		st := SyncTicket{
+		return SyncTicket{
 			Rev: t.Rev,
 			Ticket: protocol.Ticket{
 				Code: t.Code, TimeMode: t.TimeMode, Minutes: t.Minutes, IdlePauseMinutes: t.IdlePauseMinutes,
 				IdleThresholdKBPerMin: t.IdleThresholdKBPerMin, DataMB: t.DataMB, DownKbps: t.DownKbps, UpKbps: t.UpKbps,
 				ValidUntil: t.ValidUntil, Revoked: t.RevokedAt != nil, ActivatedAt: t.ActivatedAt,
+				BytesElsewhere: bytesElsewhere, SecondsElsewhere: secondsElsewhere, ReplacedAt: replacedAt,
 			},
-			State: protocol.TicketState{
-				TimeMode: t.TimeMode, Minutes: t.Minutes, DataMB: t.DataMB, ValidUntil: t.ValidUntil,
-				Revoked: t.RevokedAt != nil, BytesUsed: t.BytesUsed, SecondsUsed: t.SecondsUsed,
-			},
-		}
-		if t.ActivatedAt != nil {
-			st.State.ActivatedAt = *t.ActivatedAt
-		}
-		return st, nil
+			State: t.state(),
+		}, nil
 	})
 }
 

@@ -179,3 +179,25 @@ func TestRevokeTicket(t *testing.T) {
 		}
 	}
 }
+
+func TestTicketSessions(t *testing.T) {
+	s, st, _ := newServerHub()
+	owner := loginCookie(t, s, "admin@example.com", "correct horse battery")
+	seller := loginCookie(t, s, "seller@example.com", "seller password")
+	p := createPlan(t, s, owner, `{"name": "1 è", "minutes": 60}`)
+	call(s, "POST", "/v1/sites/"+siteID+"/ticket-batches", `{"plan_id": "`+p.ID+`", "count": 1}`, owner)
+	var code string
+	for code = range st.tickets {
+	}
+	if w := call(s, "GET", "/v1/tickets/"+code+"/sessions", "", seller); w.Code != http.StatusOK || w.Body.String() != "[]\n" {
+		t.Fatalf("sessions of an unused ticket: %d %q, want []", w.Code, w.Body)
+	}
+	st.ticketSessions = map[string][]store.Session{code: {{ID: "6f1c2e9a-4b7d-4e2f-9a31-0c5d8e7f6a1b", BytesDown: 1048576}}}
+	w := call(s, "GET", "/v1/tickets/"+strings.ToLower(code)+"/sessions", "", seller)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"bytes_down":1048576`) {
+		t.Fatalf("sessions: %d %s", w.Code, w.Body)
+	}
+	if w := call(s, "GET", "/v1/tickets/WRONG234/sessions", "", owner); w.Code != http.StatusNotFound {
+		t.Fatalf("sessions of an unknown ticket: %d, want 404", w.Code)
+	}
+}

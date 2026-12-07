@@ -2,13 +2,12 @@
 
 Kontwolè santral NetAccess la: dashboard, API ak baz done Postgres. Konsepsyon an nan [docs/controller-konsepsyon.md](../docs/controller-konsepsyon.md).
 
-**Kote nou ye:** Etap 2.
+**Kote nou ye:** Etap 3.
 - Migrasyon Postgres yo, `/healthz`, login API ak `audit_log` (Etap 0).
 - TLS: sètifika pa l ak anprent li (mòd lokal), oswa Let's Encrypt (mòd cloud).
 - Sit ak gateway, adopsyon, WebSocket gateway yo (online/offline, heartbeat), anile (Etap 1).
 - Plan, pakèt tikè, anile tikè, ak `tickets.sync` bay gateway yo (Etap 2).
-
-Rapò sesyon yo vini nan Etap 3.
+- Rapò sesyon (`session.report` atravè outbox gateway la, `usage.report` chak minit), done pa è nan `usage`, fizyon tikè ki itilize sou plizyè gateway, retansyon 90 jou (Etap 3).
 
 ## Devlopman (sou Mac la)
 
@@ -68,6 +67,7 @@ Tout wout yo eksepte `/healthz`, `/v1/login` ak `/v1/adopt` bezwen cookie login 
 | `POST /v1/sites/{id}/ticket-batches` | owner, admin, seller | Kreye `{"plan_id", "count"}` tikè (1 a 10 000), ak `"valid_until"` si w vle (90 jou pa defo). Repons lan gen kòd yo. Gateway sit la ki konekte resevwa yo touswit. |
 | `GET /v1/tickets/{code}` | tout | Yon tikè (kòd la ka gen tirè, an miniskil) |
 | `POST /v1/tickets/{code}/revoke` | owner, admin | Anile yon tikè. Gateway yo fini sesyon l epi yo refize l. |
+| `GET /v1/tickets/{code}/sessions` | tout | Sesyon tikè a sou tout gateway sit la: MAC, IP, `started_at`, `ended_at`, `end_reason`, `seconds`, okte |
 | `POST /v1/adopt` | gateway | Gateway la bay kòd la epi l resevwa token li (5 kòd enkonu pa minit pa IP) |
 | `GET /v1/gateway/ws` | gateway | WebSocket gateway yo (token bearer) |
 

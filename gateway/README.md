@@ -81,6 +81,7 @@ sudo systemctl restart netaccess-gateway
 - Idantite a (token, anprent) nan `gateway.db`. Si w efase baz done a, fòk ou adopte ankò.
 - **Tikè**: `adopt` efase tikè lokal yo ak sesyon yo, epi kontwolè a voye tikè sit la (`tickets.sync`, paj 1000 tikè). Nouvo tikè ak tikè anile rive touswit si gateway la konekte, oswa lè l rekonekte. Yon gateway adopte refize `tickets create`.
 - **Anile**: se sèlman lè kontwolè a voye kòd fèmen `4001` (oswa `error revoked`) sou yon koneksyon otantifye. Gateway la efase token li ak tikè ki poko aktive, sesyon aktif yo kontinye, men tout nouvo login jwenn "Gateway sa a pa aktive.", menm apre yon rekòmansman. Yon nouvo `adopt` retire eta sa a.
+- **Rapò**: chak sesyon ki kòmanse oswa fini ekri yon evènman nan tab `outbox` la, nan menm tranzaksyon ak sesyon an. Gateway la voye yo bay kontwolè a an lòd, epi l efase yo sèlman apre `events.ack`. Si l offline (menm si l rekòmanse), evènman yo tann nan `gateway.db`. Chak minit, li voye total sesyon aktif yo tou (`usage.report`).
 - **HTTP 401** (kontwolè a pa konnen token an, pa egzanp apre yo retabli baz done l): gateway la **pa** anile. Li kenbe token an ak tikè li yo, login yo kontinye, li ekri yon avètisman nan log la epi l eseye ankò chak èdtan. Lè kontwolè a rekonèt li ankò, li retounen nòmal.
 
 ## Tikè
@@ -93,7 +94,7 @@ sudo netaccess-gateway tickets list
 `-down` ak `-up` an kbit/s, `0` = san limit. `tickets create` mache sèlman sou yon gateway ki pa adopte.
 
 - Tikè kontwolè a gen yon `valid_until` (90 jou pa defo): apre dat sa a, yon tikè ki poko aktive jwenn "Tikè sa a pa valid ankò.".
-- Lè l demare epi chak jou, gateway la efase tikè ki fini depi plis pase 30 jou (anvan sa, yo jwenn "Tikè sa a ekspire.").
+- Lè l demare epi chak jou, gateway la efase tikè ki fini depi plis pase 30 jou e ki gen `valid_until` ki pase (anvan sa, yo jwenn "Tikè sa a ekspire."). Yon tikè lokal pa gen `valid_until`, kidonk li efase apre 30 jou.
 - **Mòd itilizasyon:** gateway la poko konte tan sesyon yo (Etap 4), kidonk yon tikè an mòd itilizasyon pa fini pa tan, sèlman pa done, `valid_until` oswa anilasyon.
 
 ## Limit nou konnen

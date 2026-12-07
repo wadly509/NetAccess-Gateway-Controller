@@ -164,7 +164,15 @@ func connectController(ctx context.Context, cfg *config.Config, st *store.Store,
 		}
 		return nil
 	}
-	go controller.NewClient(id, version, now, state, revoked, tickets).Run(ctx)
+	usage := func() ([]protocol.SessionUsage, error) {
+		active, err := st.ActiveSessions()
+		var totals []protocol.SessionUsage
+		for _, s := range active {
+			totals = append(totals, protocol.SessionUsage{ID: s.UID, Seconds: s.Seconds, BytesUp: s.BytesUp, BytesDown: s.BytesDown})
+		}
+		return totals, err
+	}
+	go controller.NewClient(id, version, now, state, revoked, tickets, st, usage).Run(ctx)
 	return nil
 }
 

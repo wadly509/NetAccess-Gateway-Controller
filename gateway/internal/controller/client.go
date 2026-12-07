@@ -34,7 +34,21 @@ const (
 	// After a 401, or a protocol the controller does not support, the
 	// gateway tries again after slowRetry.
 	slowRetry = time.Hour
+	// The gateway looks for new outbox events every outboxEvery, and sends
+	// them while fewer than outboxWindow sent events wait for their ack.
+	outboxEvery  = time.Second
+	outboxWindow = 1000
+	// A usage.report goes every usageEvery (section 3.3).
+	usageEvery = time.Minute
 )
+
+// Outbox holds the gateway's session reports until the controller stores
+// them (section 3.5). *store.Store implements it.
+type Outbox interface {
+	ResumeOutbox(lastEventSeq int64) error
+	Outbox(after int64, limit int) ([]protocol.SessionReport, error)
+	AckOutbox(upto int64) error
+}
 
 // Client keeps the gateway connected to its controller.
 type Client struct {
@@ -48,18 +62,25 @@ type Client struct {
 	revoked func() error
 	// tickets stores the tickets of a tickets.sync, and the rev they bring
 	// the gateway to.
-	tickets      func(protocol.TicketsSync) error
+	tickets func(protocol.TicketsSync) error
+	outbox  Outbox
+	// usage returns the totals of the active sessions.
+	usage        func() ([]protocol.SessionUsage, error)
 	replyTimeout time.Duration
 	slowRetry    time.Duration
+	outboxEvery  time.Duration
+	usageEvery   time.Duration
 }
 
 // NewClient returns a client for the identity of an adopted gateway. now is
 // the gateway's clock, which only goes into messages: with a pin, connecting
 // does not depend on it.
 func NewClient(id store.Identity, version string, now func() time.Time, state func() protocol.Heartbeat,
-	revoked func() error, tickets func(protocol.TicketsSync) error) *Client {
+	revoked func() error, tickets func(protocol.TicketsSync) error, outbox Outbox,
+	usage func() ([]protocol.SessionUsage, error)) *Client {
 	return &Client{id: id, version: version, tls: TLSConfig(id.Pin, now), now: now, state: state,
-		revoked: revoked, tickets: tickets, replyTimeout: replyTimeout, slowRetry: slowRetry}
+		revoked: revoked, tickets: tickets, outbox: outbox, usage: usage,
+		replyTimeout: replyTimeout, slowRetry: slowRetry, outboxEvery: outboxEvery, usageEvery: usageEvery}
 }
 
 // Run connects to the controller, and connects again whenever the
@@ -163,9 +184,21 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 		}
 	}()
 
-	var heartbeats <-chan time.Time
+	var heartbeats, outboxTicks, usageTicks <-chan time.Time
 	// The reply the gateway waits for: welcome, then each heartbeat.ack.
 	waiting := time.After(c.replyTimeout)
+	// The last outbox event sent, and the last one the controller stored.
+	var sent, acked int64
+	// After the welcome, a usage.report goes as soon as the outbox is empty,
+	// once the controller has the sessions' starts (section 3.2).
+	var usageDue bool
+	usageIfDrained := func() error {
+		if !usageDue || sent != acked {
+			return nil
+		}
+		usageDue = false
+		return c.sendUsage(ctx, conn)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -181,6 +214,14 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 			}
 			if waiting == nil {
 				waiting = time.After(c.replyTimeout)
+			}
+		case <-outboxTicks:
+			if err := c.sendOutbox(ctx, conn, &sent, acked); err != nil {
+				return err
+			}
+		case <-usageTicks:
+			if err := c.sendUsage(ctx, conn); err != nil {
+				return err
 			}
 		case msg := <-msgs:
 			switch m := msg.(type) {
@@ -198,6 +239,24 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 					return err
 				}
 				waiting = time.After(c.replyTimeout)
+				// The outbox goes on from the last event the controller stored.
+				if err := c.outbox.ResumeOutbox(m.LastEventSeq); err != nil {
+					return fmt.Errorf("outbox: %w", err)
+				}
+				sent, acked = m.LastEventSeq, m.LastEventSeq
+				if err := c.sendOutbox(ctx, conn, &sent, acked); err != nil {
+					return err
+				}
+				usageDue = true
+				if err := usageIfDrained(); err != nil {
+					return err
+				}
+				outboxTicker := time.NewTicker(c.outboxEvery)
+				defer outboxTicker.Stop()
+				outboxTicks = outboxTicker.C
+				usageTicker := time.NewTicker(c.usageEvery)
+				defer usageTicker.Stop()
+				usageTicks = usageTicker.C
 			case protocol.HeartbeatAck:
 				waiting = nil
 			case protocol.TicketsSync:
@@ -207,6 +266,17 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 				c.id.TicketsRev = m.ToRev
 				log.Printf("controller: %d tickets stored, revs %d to %d", len(m.Tickets), m.FromRev, m.ToRev)
 				if err := send(ctx, conn, protocol.TicketsAck{Rev: m.ToRev}); err != nil {
+					return err
+				}
+			case protocol.EventsAck:
+				if err := c.outbox.AckOutbox(m.Upto); err != nil {
+					return fmt.Errorf("outbox: %w", err)
+				}
+				acked = max(acked, m.Upto)
+				if err := c.sendOutbox(ctx, conn, &sent, acked); err != nil {
+					return err
+				}
+				if err := usageIfDrained(); err != nil {
 					return err
 				}
 			case protocol.Error:
@@ -219,6 +289,39 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 			}
 		}
 	}
+}
+
+// sendOutbox sends the outbox events after *sent, in order, while fewer than
+// outboxWindow sent events wait for their ack.
+func (c *Client) sendOutbox(ctx context.Context, conn *websocket.Conn, sent *int64, acked int64) error {
+	room := outboxWindow - int(*sent-acked)
+	if room <= 0 {
+		return nil
+	}
+	events, err := c.outbox.Outbox(*sent, room)
+	if err != nil {
+		return fmt.Errorf("outbox: %w", err)
+	}
+	for _, e := range events {
+		if err := send(ctx, conn, e); err != nil {
+			return err
+		}
+		*sent = e.Seq
+	}
+	return nil
+}
+
+// sendUsage sends the totals of the active sessions, if there are any.
+func (c *Client) sendUsage(ctx context.Context, conn *websocket.Conn) error {
+	sessions, err := c.usage()
+	if err != nil {
+		log.Printf("controller: usage of the sessions: %v", err)
+		return nil
+	}
+	if len(sessions) == 0 {
+		return nil
+	}
+	return send(ctx, conn, protocol.UsageReport{Time: c.now(), Sessions: sessions})
 }
 
 func (c *Client) heartbeat(ctx context.Context, conn *websocket.Conn) error {

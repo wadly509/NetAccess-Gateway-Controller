@@ -28,8 +28,10 @@ type Store interface {
 	GatewayByToken(ctx context.Context, tokenHash []byte) (store.GatewayAuth, error)
 	GatewayHello(ctx context.Context, id, version string, clockSkewMS int64, now time.Time, ticketsRev int64) (store.Hello, error)
 	GatewayHeartbeat(ctx context.Context, id string, data []byte, now time.Time) error
-	TicketsPage(ctx context.Context, siteID string, afterRev int64, limit int) ([]store.SyncTicket, error)
+	TicketsPage(ctx context.Context, siteID, gatewayID string, afterRev int64, limit int) ([]store.SyncTicket, error)
 	GatewayTicketsAck(ctx context.Context, id string, rev int64) error
+	ApplySessionReport(ctx context.Context, gatewayID string, r protocol.SessionReport, now time.Time) (store.Applied, error)
+	ApplyUsageReport(ctx context.Context, gatewayID string, r protocol.UsageReport, now time.Time) (string, error)
 }
 
 const (
@@ -42,6 +44,10 @@ const (
 	writeTimeout   = 10 * time.Second
 	// A tickets.sync carries at most ticketsPageSize tickets (section 3.3).
 	ticketsPageSize = 1000
+	// An events.ack goes after eventsAckBatch events, or at most
+	// eventsAckEvery after an event (section 3.3).
+	eventsAckBatch = 100
+	eventsAckEvery = time.Second
 )
 
 type Hub struct {
@@ -49,6 +55,7 @@ type Hub struct {
 	now      func() time.Time
 	silence  time.Duration
 	pageSize int
+	ackEvery time.Duration
 
 	mu    sync.Mutex
 	conns map[string]*gateway // by gateway ID
@@ -63,7 +70,7 @@ type gateway struct {
 }
 
 func New(st Store) *Hub {
-	return &Hub{store: st, now: time.Now, silence: silenceTimeout, pageSize: ticketsPageSize, conns: map[string]*gateway{}}
+	return &Hub{store: st, now: time.Now, silence: silenceTimeout, pageSize: ticketsPageSize, ackEvery: eventsAckEvery, conns: map[string]*gateway{}}
 }
 
 // Online reports whether the gateway is connected.
@@ -247,9 +254,25 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 	if err := h.sendTickets(ctx, g, &sync); err != nil {
 		return err
 	}
+	// The gateway's last event stored, and the last one acked.
+	stored, acked := info.LastEventSeq, info.LastEventSeq
+	ackEvents := func() error {
+		if stored == acked {
+			return nil
+		}
+		acked = stored
+		return send(ctx, conn, protocol.EventsAck{Upto: stored})
+	}
+	acks := time.NewTicker(h.ackEvery)
+	defer acks.Stop()
 	for {
 		var r received
 		select {
+		case <-acks.C:
+			if err := ackEvents(); err != nil {
+				return err
+			}
+			continue
 		case <-g.tickets:
 			if sync.sent == 0 {
 				if err := h.sendTickets(ctx, g, &sync); err != nil {
@@ -291,6 +314,28 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 			if err := h.sendTickets(ctx, g, &sync); err != nil {
 				return err
 			}
+		case protocol.SessionReport:
+			a, err := h.store.ApplySessionReport(ctx, id, m, h.now())
+			if err != nil {
+				return fmt.Errorf("event %d: %w", m.Seq, err)
+			}
+			stored = a.LastEventSeq
+			if a.TicketsChanged != "" {
+				h.TicketsChanged(a.TicketsChanged)
+			}
+			if stored-acked >= eventsAckBatch {
+				if err := ackEvents(); err != nil {
+					return err
+				}
+			}
+		case protocol.UsageReport:
+			changed, err := h.store.ApplyUsageReport(ctx, id, m, h.now())
+			if err != nil {
+				return fmt.Errorf("usage.report: %w", err)
+			}
+			if changed != "" {
+				h.TicketsChanged(changed)
+			}
 		case protocol.Error:
 			log.Printf("hub: gateway %s reports %s about %s: %s", id, m.Code, m.About, m.Message)
 		default:
@@ -302,7 +347,7 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 // sendTickets sends the next page of the site's tickets the gateway lacks,
 // if there is one. The gateway gets the following page once it acks it.
 func (h *Hub) sendTickets(ctx context.Context, g *gateway, sync *ticketSync) error {
-	page, err := h.store.TicketsPage(ctx, g.siteID, sync.acked, h.pageSize+1)
+	page, err := h.store.TicketsPage(ctx, g.siteID, g.id, sync.acked, h.pageSize+1)
 	if err != nil {
 		return fmt.Errorf("tickets of site %s after rev %d: %w", g.siteID, sync.acked, err)
 	}

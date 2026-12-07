@@ -288,3 +288,39 @@ func TestSessionOutlivesValidUntil(t *testing.T) {
 		t.Fatalf("Login past valid_until of a ticket in use: %v", err)
 	}
 }
+
+// Connected seconds go into the session at each Tick, and into its end
+// report. The time the gateway was off does not count.
+func TestSessionSeconds(t *testing.T) {
+	m, st, _, now := setup(t)
+	adopt(t, st, controllerTicket("KLTCSWDC", now.Add(24*time.Hour)))
+	if err := m.Login("KLTCSWDC", ip1, macA); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(25*time.Second + 600*time.Millisecond)
+	m.Tick()
+	*now = now.Add(10 * time.Second)
+	m.Tick()
+	if sessions, _ := st.ActiveSessions(); len(sessions) != 1 || sessions[0].Seconds != 35 {
+		t.Fatalf("sessions after 35.6 s: %+v, want 35 seconds", sessions)
+	}
+
+	// Off for 10 minutes: the restored session counts from Restore.
+	m = New(st, newFakeFirewall())
+	m.now = func() time.Time { return *now }
+	*now = now.Add(10 * time.Minute)
+	if err := m.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(4*time.Second + 500*time.Millisecond)
+	if err := m.Login("KLTCSWDC", ip2, macB); err != nil { // ends the first session: replaced
+		t.Fatal(err)
+	}
+	events, err := st.Outbox(0, 10)
+	if err != nil || len(events) != 3 {
+		t.Fatalf("outbox: %+v, %v, want start, end and start", events, err)
+	}
+	if end := events[1].Session; events[1].Event != protocol.EventEnd || end.EndReason != "replaced" || end.Seconds != 39 {
+		t.Fatalf("end report %+v, want replaced after 39 seconds", events[1])
+	}
+}

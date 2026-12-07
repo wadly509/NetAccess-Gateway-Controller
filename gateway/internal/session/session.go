@@ -60,10 +60,13 @@ type Manager struct {
 	now   func() time.Time
 	// last holds each client's firewall counters at the previous Tick.
 	last map[netip.Addr]netfw.Usage
+	// counted holds, for each active session, the time up to which its
+	// connected seconds are counted.
+	counted map[int64]time.Time
 }
 
 func New(st *store.Store, fw Firewall) *Manager {
-	return &Manager{store: st, fw: fw, now: time.Now, last: map[netip.Addr]netfw.Usage{}}
+	return &Manager{store: st, fw: fw, now: time.Now, last: map[netip.Addr]netfw.Usage{}, counted: map[int64]time.Time{}}
 }
 
 // Restore allows again the sessions that were active before a restart, and
@@ -81,8 +84,9 @@ func (m *Manager) Restore() error {
 			return err
 		}
 		if reason := endReason(t, m.now()); reason != "" {
-			// The firewall starts empty, so there is nothing to revoke.
-			if err := m.store.EndSession(s.ID, m.now(), reason); err != nil {
+			// The firewall starts empty, so there is nothing to revoke. The
+			// time the gateway was off does not count.
+			if err := m.store.EndSession(s.ID, m.now(), reason, 0); err != nil {
 				return err
 			}
 			continue
@@ -95,6 +99,7 @@ func (m *Manager) Restore() error {
 			return err
 		}
 		m.last[ip] = netfw.Usage{}
+		m.counted[s.ID] = m.now()
 	}
 	return nil
 }
@@ -143,9 +148,11 @@ func (m *Manager) Login(code string, ip netip.Addr, mac net.HardwareAddr) error 
 		return err
 	}
 	m.last[ip] = netfw.Usage{}
-	if _, err := m.store.StartSession(store.Session{TicketCode: code, MAC: mac.String(), IP: ip.String(), StartedAt: now}); err != nil {
+	id, err := m.store.StartSession(store.Session{TicketCode: code, MAC: mac.String(), IP: ip.String(), StartedAt: now})
+	if err != nil {
 		return errors.Join(err, m.fw.Revoke(ip, mac))
 	}
+	m.counted[id] = now
 	log.Printf("session: %s (%s) logged in with ticket %s", ip, mac, code)
 	return nil
 }
@@ -195,8 +202,8 @@ func (m *Manager) Tick() error {
 		cur, prev := usage[ip], m.last[ip]
 		m.last[ip] = cur
 		up, down := delta(cur.Up, prev.Up), delta(cur.Down, prev.Down)
-		if up+down > 0 {
-			if err := m.store.AddUsage(s, up, down); err != nil {
+		if seconds := m.seconds(s.ID, now); up+down+seconds > 0 {
+			if err := m.store.AddUsage(s, up, down, seconds); err != nil {
 				return err
 			}
 		}
@@ -257,7 +264,25 @@ func (m *Manager) end(s store.Session, reason string) error {
 	}
 	delete(m.last, ip)
 	log.Printf("session: %s (%s) ended: %s", ip, mac, reason)
-	return m.store.EndSession(s.ID, m.now(), reason)
+	now := m.now()
+	seconds := m.seconds(s.ID, now)
+	delete(m.counted, s.ID)
+	return m.store.EndSession(s.ID, now, reason, seconds)
+}
+
+// seconds returns the whole seconds a session was connected since they were
+// last counted. With the real clock, time.Time measures them on the
+// monotonic clock, so a change of the system clock does not count (section
+// 4.6).
+func (m *Manager) seconds(id int64, now time.Time) int64 {
+	since, ok := m.counted[id]
+	if !ok {
+		m.counted[id] = now
+		return 0
+	}
+	n := int64(now.Sub(since) / time.Second)
+	m.counted[id] = since.Add(time.Duration(n) * time.Second)
+	return n
 }
 
 // endReason returns why a session on the ticket must end, or "" if it can go

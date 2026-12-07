@@ -3,8 +3,11 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,8 +55,56 @@ func newClient(id store.Identity, clock time.Time) (*Client, chan struct{}) {
 	revoked := make(chan struct{})
 	state := func() protocol.Heartbeat { return protocol.Heartbeat{UptimeS: 86400, ActiveSessions: 3} }
 	tickets := func(protocol.TicketsSync) error { return nil }
-	c := NewClient(id, "0.2.0", func() time.Time { return clock }, state, func() error { close(revoked); return nil }, tickets)
+	usage := func() ([]protocol.SessionUsage, error) { return nil, nil }
+	c := NewClient(id, "0.2.0", func() time.Time { return clock }, state, func() error { close(revoked); return nil }, tickets,
+		&fakeOutbox{}, usage)
 	return c, revoked
+}
+
+// fakeOutbox holds session reports in memory.
+type fakeOutbox struct {
+	mu      sync.Mutex
+	events  []protocol.SessionReport
+	resumed []int64
+	acks    []int64
+}
+
+func (o *fakeOutbox) add(seq int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, protocol.SessionReport{Seq: seq, Event: protocol.EventStart, Session: protocol.Session{ID: fmt.Sprint(seq)}})
+}
+
+func (o *fakeOutbox) drop(upto int64) {
+	o.events = slices.DeleteFunc(o.events, func(e protocol.SessionReport) bool { return e.Seq <= upto })
+}
+
+func (o *fakeOutbox) ResumeOutbox(last int64) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.resumed = append(o.resumed, last)
+	o.drop(last)
+	return nil
+}
+
+func (o *fakeOutbox) Outbox(after int64, limit int) ([]protocol.SessionReport, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var events []protocol.SessionReport
+	for _, e := range o.events {
+		if e.Seq > after && len(events) < limit {
+			events = append(events, e)
+		}
+	}
+	return events, nil
+}
+
+func (o *fakeOutbox) AckOutbox(upto int64) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.acks = append(o.acks, upto)
+	o.drop(upto)
+	return nil
 }
 
 func receive(conn *websocket.Conn) (protocol.Message, error) {
@@ -266,5 +317,142 @@ func TestBackoff(t *testing.T) {
 				t.Fatalf("backoff(%d) = %v, want [0, %v)", n, d, limit)
 			}
 		}
+	}
+}
+
+// After welcome the gateway sends its outbox from the controller's
+// last_event_seq, at most 1000 events ahead of the acks, and new events as
+// they come; usage reports go on the side (section 3.5).
+func TestOutbox(t *testing.T) {
+	o := &fakeOutbox{}
+	for seq := int64(1); seq <= 1500; seq++ {
+		o.add(seq)
+	}
+	conns := make(chan *websocket.Conn)
+	done := make(chan struct{})
+	defer close(done)
+	id, _ := fakeController(t, func(conn *websocket.Conn) {
+		conns <- conn
+		<-done
+	})
+	clock := time.Date(2026, 12, 5, 14, 3, 0, 0, time.UTC)
+	c, _ := newClient(id, clock)
+	c.outbox, c.outboxEvery, c.usageEvery = o, 20*time.Millisecond, 200*time.Millisecond
+	totals := []protocol.SessionUsage{{ID: "6f1c2e9a-4b7d-4e2f-9a31-0c5d8e7f6a1b", Seconds: 60, BytesUp: 1, BytesDown: 2}}
+	c.usage = func() ([]protocol.SessionUsage, error) { return totals, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	conn := <-conns
+	receive(conn) // hello
+	reply(conn, protocol.Welcome{GatewayID: "g1", HeartbeatS: 30, LastEventSeq: 2})
+
+	// next returns the next session or usage report, answering heartbeats.
+	next := func() protocol.Message {
+		t.Helper()
+		for {
+			msg, err := receive(conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := msg.(protocol.Heartbeat); ok {
+				reply(conn, protocol.HeartbeatAck{})
+				continue
+			}
+			return msg
+		}
+	}
+	// wantEvents reads the events from up to to, skipping usage reports.
+	wantEvents := func(from, to int64) {
+		t.Helper()
+		for seq := from; seq <= to; {
+			switch m := next().(type) {
+			case protocol.UsageReport:
+			case protocol.SessionReport:
+				if m.Seq != seq {
+					t.Fatalf("event %d, want %d", m.Seq, seq)
+				}
+				seq++
+			default:
+				t.Fatalf("got %#v, want event %d", m, seq)
+			}
+		}
+	}
+	wantEvents(3, 1002)
+	// 1000 events wait for their ack: the next report is a usage report.
+	msg := next()
+	if u, ok := msg.(protocol.UsageReport); !ok || !u.Time.Equal(clock) || !slices.Equal(u.Sessions, totals) {
+		t.Fatalf("got %#v after 1000 events, want a usage report and no event", msg)
+	}
+	reply(conn, protocol.EventsAck{Upto: 1002})
+	wantEvents(1003, 1500)
+	o.add(1501)
+	wantEvents(1501, 1501)
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !slices.Equal(o.resumed, []int64{2}) || !slices.Equal(o.acks, []int64{1002}) || len(o.events) != 499 {
+		t.Fatalf("outbox resumed at %v, acked %v, %d events left, want 2, 1002 and 499", o.resumed, o.acks, len(o.events))
+	}
+}
+
+// After the welcome, a usage.report goes as soon as the controller acked the
+// whole outbox, then every usageEvery (section 3.2).
+func TestUsageAfterOutbox(t *testing.T) {
+	for _, events := range []int64{0, 3} {
+		o := &fakeOutbox{}
+		for seq := int64(1); seq <= events; seq++ {
+			o.add(seq)
+		}
+		conns := make(chan *websocket.Conn)
+		done := make(chan struct{})
+		id, _ := fakeController(t, func(conn *websocket.Conn) {
+			conns <- conn
+			<-done
+		})
+		c, _ := newClient(id, time.Now())
+		c.outbox, c.outboxEvery, c.usageEvery = o, 20*time.Millisecond, time.Hour
+		totals := []protocol.SessionUsage{{ID: "6f1c2e9a-4b7d-4e2f-9a31-0c5d8e7f6a1b", Seconds: 60}}
+		c.usage = func() ([]protocol.SessionUsage, error) { return totals, nil }
+		ctx, cancel := context.WithCancel(context.Background())
+		go c.Run(ctx)
+		conn := <-conns
+		receive(conn) // hello
+		reply(conn, protocol.Welcome{GatewayID: "g1", HeartbeatS: 30})
+		if msg, err := receive(conn); err != nil || msg.Type() != protocol.TypeHeartbeat {
+			t.Fatalf("got %#v, %v, want the first heartbeat", msg, err)
+		}
+		wantEvent := func(seq int64) {
+			t.Helper()
+			if msg, err := receive(conn); err != nil {
+				t.Fatal(err)
+			} else if r, ok := msg.(protocol.SessionReport); !ok || r.Seq != seq {
+				t.Fatalf("got %#v, want event %d", msg, seq)
+			}
+		}
+		for seq := int64(1); seq <= events; seq++ {
+			wantEvent(seq)
+		}
+		if events > 0 {
+			o.add(events + 1) // the outbox is not empty before the ack
+			wantEvent(events + 1)
+			reply(conn, protocol.EventsAck{Upto: events + 1})
+		}
+		if msg, err := receive(conn); err != nil {
+			t.Fatal(err)
+		} else if u, ok := msg.(protocol.UsageReport); !ok || !slices.Equal(u.Sessions, totals) {
+			t.Fatalf("%d events: got %#v once the outbox was acked, want a usage report", events, msg)
+		}
+		// Not after each ack: the next one goes in an hour.
+		o.add(events + 2)
+		wantEvent(events + 2)
+		reply(conn, protocol.EventsAck{Upto: events + 2})
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		if _, data, err := conn.Read(ctx2); err == nil {
+			t.Fatalf("%d events: got %s after a later ack, want nothing", events, data)
+		}
+		cancel2()
+		cancel()
+		close(done)
 	}
 }

@@ -1,6 +1,6 @@
 # NetAccess Controller: dokiman konsepsyon
 
-> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0, 1 ak 2 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3).
+> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0, 1, 2 ak 3 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3). Etap 2 revize: gateway la efase yon tikè fini sèlman si `valid_until` li pase tou (4.8).
 > **Baz:** Gateway MVP a (`gateway/`, commit `59c0e7f`).
 
 **Sa ki chanje nan vèsyon 2:**
@@ -523,9 +523,12 @@ CREATE TABLE outbox (
 
 - `StartSession` ak `EndSession` ekri nan outbox la **nan menm tranzaksyon an** ak sesyon an. Si kouran an koupe, swa toude chanjman yo fèt, swa okenn pa fèt.
 - **`AUTOINCREMENT` obligatwa.** San li, SQLite ka reitilize yon nimewo lè outbox la vid, e kontwolè a ta kwè se yon doub.
-- **Bò kontwolè**, chak evènman trete nan yon tranzaksyon Postgres:
+- Gateway la ekri nan outbox la sèlman lè l adopte e li pa anile: yon gateway poukont li (2.5) pa gen kontwolè pou resevwa evènman yo. `adopt` vide outbox la.
+- Apre `welcome`, gateway la voye evènman yo an lòd, jiska 1000 san ack. Li tcheke outbox la chak segonn pou nouvo evènman.
+- **Bò kontwolè**, chak evènman trete nan yon tranzaksyon Postgres ki bloke liy gateway la (`FOR UPDATE`):
   - si `seq` ≤ `gateways.last_event_seq`, li sote evènman an;
   - sinon, li aplike evènman an epi l mete `last_event_seq = seq`.
+  - Yon evènman kontwolè a pa ka aplike (tikè yon lòt sit, chan ki pa valid, sesyon yon lòt gateway) ekri nan log la epi l sote, men `last_event_seq` avanse kanmenm. Si kontwolè a te refize l, outbox gateway la ta bloke pou toujou.
 - **Baz done gateway la retounen nan yon ansyen backup.** Si `welcome.last_event_seq` pi gran pase dènye `seq` gateway la te janm bay, gateway la avanse kontè li a. Konsa nouvo evènman yo pa sote.
 - **Kapasite:** gen 2 evènman pa sesyon, kidonk 1000 sesyon pa jou bay 2000 liy pa jou. Yon gateway ka rete offline plizyè mwa.
 
@@ -570,6 +573,13 @@ Si tikè a gen sesyon sou plis pase yon gateway, kontwolè a ogmante `rev` li. K
 - `replaced_at`: si pwòp sesyon gateway la te kòmanse anvan, li fini l.
 
 Yon tikè ki itilize sou yon sèl gateway pa voye okenn `tickets.sync` anplis, kidonk pa gen trafik pou granmesi.
+
+**Kijan kontwolè a kalkile chan sa yo:**
+
+- `bytes_used` ak `seconds_used` se total k ap monte. Chak rapò ajoute diferans ant nouvo total sesyon an ak dènye total kontwolè a te genyen pou li. Kontwolè a pa rekalkile sòm nan, kidonk retansyon an (5) pa chanje yo.
+- `bytes_elsewhere`, `seconds_elsewhere` ak `replaced_at` kalkile pou chak gateway lè `tickets.sync` la ap prepare: sòm sesyon tikè a sou **lòt** gateway yo, ak dènye `started_at` yo. Konsa yon gateway pa janm konte pwòp done l de fwa.
+- Pandan yon tikè gen sesyon sou plis pase yon gateway, chak rapò sou li (kòmanse, fini, `usage.report` chak minit) ba l yon nouvo `rev`. Tikè sa yo ra, kidonk sa pa fè anpil trafik.
+- **Limit jiska Etap 6:** gateway la sere `replaced_at`, men li poko fini pwòp sesyon l avè l.
 
 **Pi gwo pèt posib:** pandan 2 gateway offline, yon tikè ka bay jiska 2 fwa tan l ak done l (3 fwa ak 3 gateway). Sa sispann lè toude rekonekte. Sa mande yon sit ki gen plizyè gateway, toude offline, ak yon kòd yo pataje, kidonk li ra.
 
@@ -670,8 +680,10 @@ Menm fonksyon an nan pake `protocol` la, kidonk gateway la ak kontwolè a dakò 
 **Sou gateway la:**
 
 - Lè l demare, epi yon fwa pa jou, gateway la note `finished_at` sou chak tikè fini ki poko genyen l.
-- Menm lè a, li efase tikè ki fini depi plis pase **30 jou**, ansanm ak sesyon fini yo. Li pa janm efase yon tikè ki gen yon sesyon aktif. Rapò sesyon sa yo deja nan outbox la (outbox la gen pwòp kopi done yo) oswa nan kontwolè a.
+- Menm lè a, li efase tikè ki fini depi plis pase **30 jou** **epi** ki gen `valid_until` ki pase, ansanm ak sesyon fini yo. Li pa janm efase yon tikè ki gen yon sesyon aktif. Rapò sesyon sa yo deja nan outbox la (outbox la gen pwòp kopi done yo) oswa nan kontwolè a.
 - Poukisa 30 jou? Pandan yon mwa, yon kliyan ki tounen ak yon ansyen kòd jwenn "Tikè sa a ekspire." olye "Kòd sa a pa bon." Sa ede sèvis kliyan.
+- Poukisa `valid_until` tou? Kontwolè a ka voye yon tikè fini ankò, pa egzanp apre yon fizyon (4.4). Si gateway la te efase l, tikè a ta tounen ak `seconds_used` ak `bytes_used` = 0, paske `bytes_elsewhere` pa gen done pwòp gateway sa a. Yon tikè an mòd itilizasyon oswa ak limit done ta vin valid ankò. Apre `valid_until`, sa pa ka rive: tikè a refize kanmenm ("Tikè sa a pa valid ankò.").
+- Yon tikè lokal (2.5) pa gen `valid_until`, kidonk li efase apre 30 jou.
 
 **Sou kontwolè a:**
 
@@ -873,7 +885,7 @@ Nòt:
 - **Audit.** Chak aksyon yon `owner`, `admin` oswa `seller` ekri yon liy `audit_log` nan menm tranzaksyon ak aksyon an: yon aksyon pa ka fèt san trase.
   - Aksyon yo: `user.login`, `ticket_batch.create`, `ticket_batch.print`, `ticket.revoke`, `plan.create`, `plan.update`, `site.create`, `site.update`, `gateway.add`, `gateway.revoke`, `user.create`, `user.update`.
   - Login ki echwe yo pa nan `audit_log` (pa toujou gen yon `user_id`), men yo gen pwòp limit tantativ yo.
-- **Retansyon (desizyon K9).** Yon travay chak jou efase sesyon ki fini depi plis pase **90 jou**, si tikè yo a fini tou. MAC yo se done pèsonèl.
+- **Retansyon (desizyon K9).** Yon travay efase sesyon ki fini depi plis pase **90 jou**, si tikè yo a fini tou. MAC yo se done pèsonèl. Travay la kouri lè kontwolè a demare, epi chak 24 è.
   - `usage` (pa gen MAC), `tickets` ak `audit_log` rete.
   - Sesyon yon tikè ki toujou valid pa efase, paske kontwolè a bezwen yo pou kalkile `bytes_elsewhere` ak `seconds_elsewhere`.
 - **Done `usage` pandan offline.** Done yon gateway offline yo tonbe nan è li rekonekte a, pa nan è yo te itilize a, paske `usage.report` bay total, pa istwa. Sa ase pou grafik, e total chak sesyon yo rete egzak.
@@ -1031,13 +1043,17 @@ rezo Docker "netaccess-e2e"
 7. `adopt` efase tikè lokal yo, e `tickets create` lokal refize.
 8. **Premye senkronizasyon:** yon sit gen 100 tikè, ladan yo 40 fini (anile, fin itilize). Yon nouvo gateway resevwa egzakteman 60.
 9. **Netwayaj:**
-   - nan SQLite gateway la, `finished_at` yon tikè mete 31 jou pi bonè, e `finished_at` yon lòt mete 29 jou pi bonè;
+   - nan SQLite gateway la, `finished_at` yon tikè mete 31 jou pi bonè (ak `valid_until` li pase), e `finished_at` yon lòt mete 29 jou pi bonè;
    - apre gateway la rekòmanse, premye tikè a disparèt ("Kòd sa a pa bon."), e dezyèm lan toujou la ("Tikè sa a ekspire.").
 
-### Etap 3: Rapò (`session.report`, `usage.report`, outbox, retansyon)
+### Etap 3: Rapò (`session.report`, `usage.report`, outbox, retansyon) (fèt)
 
 - **Gateway:** outbox, UUID sesyon, `seconds`, rapò.
 - **Kontwolè:** aplike evènman yo, `usage` pa è, fizyon tikè, travay retansyon an.
+  - API: `GET /v1/tickets/{code}/sessions` (sesyon yon tikè sou tout gateway sit la).
+- **Limit:**
+  - jiska Etap 4, `tickets.seconds_used` gateway la poko konte (men `sessions.seconds` konte, e kontwolè a resevwa l);
+  - jiska Etap 6, gateway la poko aplike `replaced_at` (4.4).
 
 **Tès e2e:**
 1. Apre yon login, sesyon an parèt nan API a nan mwens pase 5 s. Apre kliyan an telechaje 1 MB, done yo ak `seconds` parèt nan mwens pase 70 s.
@@ -1045,6 +1061,7 @@ rezo Docker "netaccess-e2e"
 3. Si kontwolè a mouri (`kill -9`) pandan l ap resevwa outbox la, epi l rekòmanse, pa gen pèt ni doub.
 4. Si gateway la rekòmanse pandan l offline, outbox la toujou la apre.
 5. **Retansyon:** de sesyon yon tikè fini chanje dat nan Postgres, youn a 91 jou, lòt la a 89 jou. Yon sesyon 91 jou yon tikè ki toujou valid chanje tou. Apre kontwolè a rekòmanse, se sèlman premye a ki disparèt.
+6. **Fizyon (4.4):** yon tikè ki te itilize sou yon gateway itilize sou yon lòt. Li jwenn yon nouvo `rev`, e dezyèm gateway la resevwa `seconds_elsewhere`, `bytes_elsewhere` ak `replaced_at` premye a.
 
 ### Etap 4: Mòd itilizasyon (Kanpe, kanpe otomatik)
 

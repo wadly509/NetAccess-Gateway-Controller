@@ -33,6 +33,7 @@ type Store interface {
 	CreateBatch(ctx context.Context, user store.User, siteID, planID string, count int, validUntil time.Time) (store.Batch, error)
 	Ticket(ctx context.Context, organizationID, code string) (store.Ticket, error)
 	RevokeTicket(ctx context.Context, user store.User, code string, now time.Time) (store.Ticket, error)
+	TicketSessions(ctx context.Context, organizationID, code string) ([]store.Session, error)
 }
 
 // Hub serves the gateways' WebSocket. *hub.Hub implements it.
@@ -94,6 +95,7 @@ func New(st Store, h Hub, ctrl Controller) *Server {
 	s.mux.HandleFunc("POST /v1/sites/{id}/ticket-batches", s.withUser(s.createBatch, "owner", "admin", "seller"))
 	s.mux.HandleFunc("GET /v1/tickets/{code}", s.withUser(s.ticket, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/tickets/{code}/revoke", s.withUser(s.revokeTicket, "owner", "admin"))
+	s.mux.HandleFunc("GET /v1/tickets/{code}/sessions", s.withUser(s.ticketSessions, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/adopt", s.adopt)
 	s.mux.Handle("GET /v1/gateway/ws", h)
 	return s

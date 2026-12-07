@@ -150,6 +150,7 @@ pass "after a restart the pin is the same ($pin), and the session still works"
 
 # ---- Stage 1: adoption, TLS, connection, heartbeat, revocation
 # ---- Stage 2: tickets (and a 401, which does not revoke)
+# ---- Stage 3: session reports, outbox, retention
 
 gw() { docker exec "$gw" "$@"; }
 client() { docker exec "$gw" ip netns exec client "$@"; }
@@ -208,6 +209,13 @@ wait_until() {
 gateway_is() { api GET "/v1/gateways/$1"; [[ $(field "$2") == true ]]; }
 wait_gateway() { wait_until "$3" gateway_is "$1" "$2"; }
 has_ticket() { [[ $(gwdb "SELECT count(*) FROM tickets WHERE code = '$1'") == 1 ]]; }
+# sessions_are CODE COUNT: the API shows COUNT sessions of the ticket CODE.
+sessions_are() { api GET "/v1/tickets/$1/sessions"; [[ $status == 200 && $(field length) == "$2" ]]; }
+ticket_id() { sql "SELECT id FROM tickets WHERE code = '$1'"; }
+last_event_seq() { sql "SELECT last_event_seq FROM gateways WHERE id = '$1'"; }
+# download BYTES fetches BYTES from the internet, from the client.
+download() { client curl -s -o /dev/null -m 60 "https://speed.cloudflare.com/__down?bytes=$1"; }
+session_ended() { [[ $(gwdb "SELECT count(*) FROM sessions WHERE ticket_code = '$1' AND ended_at IS NOT NULL") == 1 ]]; }
 
 # add_gateway NAME [SITE] adds a gateway to the site, and sets $gid, $code and $command.
 add_gateway() {
@@ -347,6 +355,15 @@ batch_audits=$(sql "SELECT count(*) FROM audit_log WHERE action = 'ticket_batch.
 [[ $(audited plan.create "plan:$plan") == 1 && $batch_audits == 1 ]] || fail "stage 2 (1): audit_log lacks plan.create or ticket_batch.create"
 pass "stage 2 (1): a plan and a batch of 10 tickets from the API; the gateway had them within ${waited} s, a client logged in with $lower (lower case) and got the plan's 1000/500 kbit/s; audit_log has plan.create and ticket_batch.create"
 
+# Stage 3 (1): the session reaches the API at once, its data with the next
+# usage.report (every 60 s, after a Tick every 10 s).
+wait_until 5 sessions_are "${ten[0]}" 1 || fail "stage 3 (1): the session is not in the API 5 s after the login: $status $body"
+appeared=$waited
+download 1000000 || fail "stage 3 (1): the client's download of 1 MB"
+data_reported() { api GET "/v1/tickets/${ten[0]}/sessions"; (( $(field '.[0].bytes_down') >= 1000000 && $(field '.[0].seconds') > 0 )); }
+wait_until 70 data_reported || fail "stage 3 (1): the 1 MB is not in the API 70 s after the download: $body"
+pass "stage 3 (1): the session was in the API within ${appeared} s of the login, its 1 MB and its seconds ($(field '.[0].seconds')) within ${waited} s of the download"
+
 # Stage 2 (6) starts: a ticket valid for 30 s.
 short_until=$(docker exec "$ctrl" date -u -d '+30 seconds' +%Y-%m-%dT%H:%M:%SZ)
 short_created=$(date +%s)
@@ -399,6 +416,7 @@ wait_gateway_log "pin mismatch: the controller's key has pin $fake, expected $pi
 api GET "/v1/gateways/$g3"
 [[ $(field .online) == false ]] || fail "(4) the gateway is online with the fake controller"
 [[ $(login_status "$client_ip" "${ten[2]}") == 303 ]] || fail "(4) login while the controller has another key"
+download 100000 || fail "(4) download while the controller has another key" # bytes for section 4.4
 logged_in "$client_ip" || fail "(4) the portal does not show the session"
 docker exec "$ctrl" sh -c "cd $key_dir && mv tls.key.real tls.key && rm tls.crt"
 docker restart "$ctrl" >/dev/null
@@ -408,23 +426,121 @@ wait_healthy
 wait_gateway "$g3" .online 70 || fail "(4) the gateway is not online 70 s after the real key came back"
 pass "(4) with another key at the controller's address, the gateway refuses to connect, logs the pin mismatch and stays offline while logins go on; with the real key it is online again within $(($(date +%s) - restarted)) s"
 
+# Stage 3 (2): tickets of a minute, for complete sessions while blocked.
+api POST /v1/plans '{"name": "1 min", "minutes": 1}'
+[[ $status == 201 ]] || fail "stage 3 (2): create plan: $status $body"
+create_batch "$site" "$(field .id)" 3
+mins=("${codes[@]}")
+wait_until 10 has_ticket "${mins[2]}" || fail "stage 3 (2): the tickets of a minute did not reach the gateway"
+
 upstream nft add table ip e2e_block
 upstream nft add chain ip e2e_block forward '{ type filter hook forward priority 0; }'
 upstream nft add rule ip e2e_block forward ip daddr "$ctrl_ip" drop
 upstream nft add rule ip e2e_block forward ip saddr "$ctrl_ip" drop
-wait_gateway "$g3" '.online | not' 100 || fail "(8) the gateway is still online 100 s after upstream blocked the controller"
-offline_after=$waited
+blocked=$(date +%s)
+for i in 0 1 2; do
+  [[ $(login_status "$client_ip" "${mins[$i]}") == 303 ]] || fail "stage 3 (2): login with ${mins[$i]} while the controller is blocked"
+  download 100000 || fail "stage 3 (2): download during session $((i + 1))"
+  wait_until 90 session_ended "${mins[$i]}" || fail "stage 3 (2): session $((i + 1)) did not end 90 s after its login"
+  if [[ $i == 0 ]]; then
+    left=$((100 - ($(date +%s) - blocked)))
+    wait_gateway "$g3" '.online | not' "$left" || fail "(8) the gateway is still online 100 s after upstream blocked the controller"
+    offline_after=$(($(date +%s) - blocked))
+  fi
+done
+[[ $(gwdb "SELECT count(*) FROM sessions WHERE ticket_code IN ('${mins[0]}', '${mins[1]}', '${mins[2]}') AND end_reason = 'expired'") == 3 ]] ||
+  fail "stage 3 (2): the 3 sessions did not end with expired"
+
+# Stage 3 (4): the outbox outlives a restart while offline. The gateway also
+# gets 10000 more events, 5000 sessions of 1000 bytes on ${ten[9]}, so the
+# controller is still busy with them in stage 3 (3).
+synthetic="WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000),
+    e(k, event) AS (VALUES (0, 'start'), (1, 'end'))
+  INSERT INTO outbox (type, data, created_at)
+  SELECT 'session.report', json_object('seq', 0, 'event', event, 'session', json_object(
+      'id', printf('00000000-0000-4000-8000-%012d', i), 'ticket_code', '${ten[9]}',
+      'mac', '02:00:00:00:00:99', 'ip', '10.10.0.199',
+      'started_at', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours'),
+      'ended_at', CASE k WHEN 1 THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours', '+1 second') END,
+      'end_reason', CASE k WHEN 1 THEN 'replaced' ELSE '' END,
+      'seconds', k, 'bytes_up', 0, 'bytes_down', k * 1000)), unixepoch()
+  FROM n, e ORDER BY i, k"
+outbox_before=$(gwdb "SELECT count(*) FROM outbox")
+(( outbox_before >= 6 )) || fail "stage 3 (4): the outbox has $outbox_before events, want at least the 3 sessions' 6"
+stop_gateway
+gwdb "$synthetic"
+start_gateway
+outbox_after=$(gwdb "SELECT count(*) FROM outbox")
+[[ $outbox_after == $((outbox_before + 10000)) ]] || fail "stage 3 (4): the outbox has $outbox_after events after the restart, want $((outbox_before + 10000))"
+pass "stage 3 (4): the gateway restarted while offline, and its outbox is still there ($outbox_before events, and the 10000 added)"
+
 [[ $(login_status "$client_ip" "${ten[3]}") == 303 ]] || fail "(8) login while the controller is blocked"
 create_batch "$site" "$plan" 1
 late=${codes[0]}
 login_page 10.10.0.51 "$late" | grep -q "Kòd sa a pa bon." || fail "stage 2 (4): a ticket made while the controller is blocked works already"
+
+# Stage 3 (3): kill -9 the controller while it stores the outbox.
+start_seq=$(last_event_seq "$g3")
+end_seq=$(gwdb "SELECT max(seq) FROM outbox")
 upstream nft delete table ip e2e_block
+unblocked=$(date +%s)
+killed=
+while (( $(date +%s) - unblocked < 150 )); do
+  stored=$(last_event_seq "$g3")
+  if (( stored > start_seq + 500 && stored < end_seq - 500 )); then
+    docker kill -s KILL "$ctrl" >/dev/null
+    killed=$stored
+    break
+  fi
+  (( stored >= end_seq - 500 )) && break
+  sleep 0.2
+done
+[[ -n $killed ]] || fail "stage 3 (3): the controller was not caught storing the outbox (events $start_seq to $end_seq, stored up to $stored)"
+docker start "$ctrl" >/dev/null
+wait_healthy
 wait_gateway "$g3" .online 100 || fail "(8) the gateway is not online 100 s after upstream unblocked the controller"
-online_after=$waited
+online_after=$(($(date +%s) - unblocked))
 wait_until 10 has_ticket "$late" || fail "stage 2 (4): the ticket made while blocked is not on the gateway 10 s after it reconnected"
 [[ $(login_status "$client_ip" "$late") == 303 ]] || fail "stage 2 (4): login with the ticket made while blocked"
-pass "(8) blocked by upstream, the gateway is offline after ${offline_after} s and logins go on; unblocked, it is online again after ${online_after} s"
+pass "(8) blocked by upstream, the gateway is offline after ${offline_after} s and logins go on; unblocked (and the controller killed and restarted), it is online again after ${online_after} s"
 pass "stage 2 (4): a ticket the API made while the controller was blocked works ${waited} s after the gateway reconnected"
+
+drained() { [[ $(gwdb "SELECT count(*) FROM outbox") == 0 && $(last_event_seq "$g3") -ge $end_seq ]]; }
+wait_until 120 drained || fail "stage 3 (3): the outbox is not empty 120 s after the restart: $(gwdb "SELECT count(*) FROM outbox") events left, last stored $(last_event_seq "$g3") of $end_seq"
+t9=$(ticket_id "${ten[9]}")
+[[ $(sql "SELECT count(*) FROM sessions WHERE ticket_id = '$t9'") == 5000 ]] || fail "stage 3 (3): $(sql "SELECT count(*) FROM sessions WHERE ticket_id = '$t9'") sessions of ${ten[9]}, want 5000"
+api GET "/v1/tickets/${ten[9]}"
+[[ $(field .bytes_used) == 5000000 && $(field .seconds_used) == 5000 ]] || fail "stage 3 (3): ${ten[9]} has $(field .bytes_used) bytes and $(field .seconds_used) seconds, want 5000000 and 5000"
+off=$(sql "SELECT count(*) FROM tickets t WHERE t.site_id = '$site' AND (t.bytes_used, t.seconds_used) <>
+  (SELECT coalesce(sum(bytes_up + bytes_down), 0), coalesce(sum(seconds), 0) FROM sessions WHERE ticket_id = t.id)")
+[[ $off == 0 ]] || fail "stage 3 (3): $off tickets whose bytes_used or seconds_used is not the sum of their sessions"
+[[ $(sql "SELECT (SELECT sum(bytes_up + bytes_down) FROM usage WHERE gateway_id = '$g3') =
+  (SELECT sum(bytes_up + bytes_down) FROM sessions WHERE gateway_id = '$g3')") == t ]] || fail "stage 3 (3): the gateway's usage is not the sum of its sessions"
+pass "stage 3 (3): killed with kill -9 after storing events up to $killed (of $start_seq to $end_seq), the controller got the rest after its restart: the 5000 sessions of ${ten[9]}, 5000000 bytes and 5000 seconds, and every ticket's and the gateway's usage is the sum of their sessions: nothing lost, nothing twice"
+
+for i in 0 1 2; do
+  sessions_are "${mins[$i]}" 1 || fail "stage 3 (2): the API shows $(field length) sessions of ${mins[$i]}, want 1"
+  got=$(field '.[0] | "\(.id) \(.seconds) \(.bytes_up) \(.bytes_down) \(.end_reason)"')
+  want=$(gwdb "SELECT uid || ' ' || seconds || ' ' || bytes_up || ' ' || bytes_down || ' ' || end_reason FROM sessions WHERE ticket_code = '${mins[$i]}'")
+  [[ $got == "$want" ]] || fail "stage 3 (2): session of ${mins[$i]} in the API '$got', on the gateway '$want'"
+  (( $(field '.[0].bytes_down') > 100000 )) || fail "stage 3 (2): session of ${mins[$i]} has $(field '.[0].bytes_down') bytes down, want the 100 kB download"
+done
+pass "stage 3 (2): the 3 sessions the client completed while the controller was blocked are in the API, one each, with the gateway's ID, seconds, data and end reason"
+
+# Stage 3 (5): retention. Sessions of a finished ticket ended 91 and 89
+# days ago, and one of a ticket still valid ended 91 days ago.
+sql "UPDATE sessions SET ended_at = now() - interval '91 days' WHERE ticket_id = '$(ticket_id "${mins[0]}")';
+  UPDATE sessions SET ended_at = now() - interval '89 days' WHERE ticket_id = '$(ticket_id "${mins[1]}")';
+  UPDATE sessions SET ended_at = now() - interval '91 days' WHERE ticket_id = '$(ticket_id "${ten[2]}")'" >/dev/null
+docker restart "$ctrl" >/dev/null
+wait_healthy
+retention_ran() { [[ $(docker logs "$ctrl" 2>&1) == *"store: deleted 1 sessions ended more than 90 days ago"* ]]; }
+wait_until 10 retention_ran || fail "stage 3 (5): the controller's log does not say it deleted 1 session"
+sessions_are "${mins[0]}" 0 || fail "stage 3 (5): the session of a finished ticket, ended 91 days ago, is still there"
+sessions_are "${mins[1]}" 1 || fail "stage 3 (5): the session of a finished ticket, ended 89 days ago, is gone"
+sessions_are "${ten[2]}" 1 || fail "stage 3 (5): the session of a ticket still valid, ended 91 days ago, is gone"
+pass "stage 3 (5): after a restart the controller deleted the session of a finished ticket ended 91 days ago, and kept the one ended 89 days ago and the one of a ticket still valid"
+wait_gateway "$g3" .online 70 || fail "the gateway is not online 70 s after the controller restarted"
 
 mark_gateway_log
 stop_gateway
@@ -448,7 +564,11 @@ pass "a gateway whose clock is a year behind (NETACCESS_CLOCK_OFFSET=-8760h) con
 # restarts with its clock right again.
 mark_gateway_log
 stop_gateway
-sql "CREATE TABLE gateway_backup AS SELECT * FROM gateways WHERE id = '$g3'; DELETE FROM gateways WHERE id = '$g3'" >/dev/null
+sql "CREATE TABLE gateway_backup AS SELECT * FROM gateways WHERE id = '$g3';
+  CREATE TABLE sessions_backup AS SELECT * FROM sessions WHERE gateway_id = '$g3';
+  CREATE TABLE usage_backup AS SELECT * FROM usage WHERE gateway_id = '$g3';
+  DELETE FROM usage WHERE gateway_id = '$g3'; DELETE FROM sessions WHERE gateway_id = '$g3';
+  DELETE FROM gateways WHERE id = '$g3'" >/dev/null
 docker restart "$ctrl" >/dev/null
 wait_healthy
 start_gateway
@@ -457,7 +577,8 @@ wait_gateway_log "the controller does not know this gateway's token (HTTP 401)" 
 [[ $(gwdb "SELECT token IS NOT NULL AND revoked_at IS NULL FROM controller") == 1 ]] || fail "401: the gateway dropped its token"
 [[ $(login_status "$client_ip" "${ten[4]}") == 303 ]] || fail "401: login with a ticket the gateway has"
 logged_in "$client_ip" || fail "401: the portal does not show the session"
-sql "INSERT INTO gateways SELECT * FROM gateway_backup; DROP TABLE gateway_backup" >/dev/null
+sql "INSERT INTO gateways SELECT * FROM gateway_backup; INSERT INTO sessions SELECT * FROM sessions_backup;
+  INSERT INTO usage SELECT * FROM usage_backup; DROP TABLE gateway_backup, sessions_backup, usage_backup" >/dev/null
 stop_gateway
 start_gateway
 wait_gateway "$g3" .online 10 || fail "401: the gateway is not online once the controller knows it again"
@@ -505,10 +626,27 @@ out=$(docker exec "$gw" env SSL_CERT_FILE=/ca.pem netaccess-gateway adopt -contr
 stop_gateway
 start_gateway SSL_CERT_FILE=/ca.pem
 wait_gateway "$g4" ".online and .tickets_rev == .site_tickets_rev" 30 || fail "(5) the gateway is not online and synced 30 s after its restart: $body"
-# The site's 5012 tickets, but the revoked one and the one past its valid_until.
-[[ $(gwdb "SELECT count(*) FROM tickets") == 5010 ]] || fail "(5) the new gateway has $(gwdb "SELECT count(*) FROM tickets") tickets, want 5010"
+# The site's 5015 tickets, but the revoked one, the one past its valid_until,
+# the 3 of a minute and ${ten[9]}, whose sessions of stage 3 (3) started 2
+# hours ago.
+[[ $(gwdb "SELECT count(*) FROM tickets") == 5009 ]] || fail "(5) the new gateway has $(gwdb "SELECT count(*) FROM tickets") tickets, want 5009"
 [[ $(login_status "$client_ip" "${ten[5]}") == 303 ]] || fail "(5) logins are still refused after a new adoption"
-pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online and has the site's 5010 unfinished tickets in ${waited} s, and logins work again"
+pass "(5) with a certificate from a CA the gateway trusts, adopt without -pin asks nothing and keeps no pin; the gateway is online and has the site's 5009 unfinished tickets in ${waited} s, and logins work again"
+
+# Stage 3, section 4.4: ${ten[2]}, used on gateway 3, now on gateway 4 too.
+t2=$(ticket_id "${ten[2]}")
+(( $(sql "SELECT sum(bytes_down) FROM sessions WHERE ticket_id = '$t2'") > 100000 )) || fail "4.4: ${ten[2]} has no bytes on gateway 3"
+elsewhere=$(sql "SELECT sum(seconds) || ' ' || sum(bytes_up + bytes_down) || ' ' || extract(epoch FROM max(started_at))::bigint
+  FROM sessions WHERE ticket_id = '$t2'")
+rev=$(sql "SELECT rev FROM tickets WHERE id = '$t2'")
+[[ $(login_status "$client_ip" "${ten[2]}") == 303 ]] || fail "4.4: login with ${ten[2]} on gateway 4"
+new_rev() { (( $(sql "SELECT rev FROM tickets WHERE id = '$t2'") > rev )); }
+wait_until 10 new_rev || fail "4.4: ${ten[2]} got no new rev once used on a second gateway"
+rev=$(sql "SELECT rev FROM tickets WHERE id = '$t2'")
+wait_gateway "$g4" ".tickets_rev >= $rev" 10 || fail "4.4: gateway 4 did not store rev $rev: $body"
+got=$(gwdb "SELECT seconds_elsewhere || ' ' || bytes_elsewhere || ' ' || replaced_at FROM tickets WHERE code = '${ten[2]}'")
+[[ $got == "$elsewhere" ]] || fail "4.4: gateway 4 has '$got' of ${ten[2]} used elsewhere, want gateway 3's '$elsewhere'"
+pass "section 4.4: once ${ten[2]} of gateway 3 was used on gateway 4 too, it got a new rev, and gateway 4 got its use on gateway 3 (seconds, bytes, last start: $elsewhere)"
 
 # A gateway offline when it is revoked learns it when it connects again.
 mark_gateway_log
@@ -547,10 +685,12 @@ finished=$(printf "'%s'," "${hundred[@]:0:40}")
 [[ $(gwdb "SELECT count(*) FROM tickets WHERE code IN (${finished%,})") == 0 ]] || fail "stage 2 (8): the new gateway got finished tickets"
 pass "stage 2 (8): of a site's 100 tickets, 20 revoked and 20 used up, a new gateway got exactly the 60 others"
 
-# Stage 2 (9): the gateway deletes tickets finished for more than 30 days.
+# Stage 2 (9): the gateway deletes tickets finished for more than 30 days
+# whose valid_until passed.
 old=${hundred[40]} recent=${hundred[41]}
 day=86400
-gwdb "UPDATE tickets SET activated_at = unixepoch() - 40 * $day, finished_at = unixepoch() - 31 * $day WHERE code = '$old';
+gwdb "UPDATE tickets SET activated_at = unixepoch() - 40 * $day, finished_at = unixepoch() - 31 * $day,
+    valid_until = unixepoch() - $day WHERE code = '$old';
   UPDATE tickets SET activated_at = unixepoch() - 40 * $day, finished_at = unixepoch() - 29 * $day WHERE code = '$recent'"
 mark_gateway_log
 stop_gateway

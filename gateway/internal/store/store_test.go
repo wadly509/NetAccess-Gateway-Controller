@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -166,7 +168,7 @@ func TestSaveTickets(t *testing.T) {
 	// A later rev keeps what this gateway counted, and the earliest first login.
 	login := time.Unix(1_800_000_000, 0)
 	st.StartSession(Session{TicketCode: "KLTCSWDC", MAC: "02:00:00:00:00:01", IP: "10.10.0.100", StartedAt: login})
-	st.AddUsage(Session{ID: 1, TicketCode: "KLTCSWDC"}, 100, 200)
+	st.AddUsage(Session{ID: 1, TicketCode: "KLTCSWDC"}, 100, 200, 10)
 	later, earlier := login.Add(time.Hour), login.Add(-time.Minute)
 	update := syncTicket("KLTCSWDC")
 	update.Revoked, update.ActivatedAt, update.BytesElsewhere, update.SecondsElsewhere = true, &later, 5000, 60
@@ -216,8 +218,10 @@ func TestClean(t *testing.T) {
 	st.SaveTickets([]protocol.Ticket{syncTicket("VALID234"), revoked, active, syncTicket("OLD23456")}, 4)
 	st.StartSession(Session{TicketCode: "ACTIVE23", MAC: "02:00:00:00:00:01", IP: "10.10.0.100", StartedAt: now})
 	st.StartSession(Session{TicketCode: "OLD23456", MAC: "02:00:00:00:00:02", IP: "10.10.0.101", StartedAt: now})
-	st.EndSession(2, now, "expired")
-	st.db.Exec(`UPDATE tickets SET finished_at = ? WHERE code = 'OLD23456'`, now.Add(-31*24*time.Hour).Unix())
+	st.EndSession(2, now, "expired", 0)
+	st.db.Exec(`UPDATE tickets SET finished_at = ?, valid_until = ? WHERE code = 'OLD23456'`,
+		now.Add(-31*24*time.Hour).Unix(), now.Add(-24*time.Hour).Unix())
+	st.db.Exec(`UPDATE tickets SET valid_until = ? WHERE code IN ('REVOKED2', 'ACTIVE23')`, now.Add(24*time.Hour).Unix())
 
 	if n, err := st.Clean(now, 30*24*time.Hour); n != 1 || err != nil {
 		t.Fatalf("Clean = %d, %v, want 1 ticket deleted", n, err)
@@ -237,12 +241,55 @@ func TestClean(t *testing.T) {
 		t.Fatalf("finished_at %v, want now for the revoked tickets only", finished)
 	}
 
-	// 30 days later the revoked tickets go, but not while a session is active.
+	// 30 days later, past their valid_until, the revoked tickets go, but not
+	// while a session is active.
 	if n, err := st.Clean(now.Add(30*24*time.Hour+time.Second), 30*24*time.Hour); n != 1 || err != nil {
 		t.Fatalf("Clean 30 days later = %d, %v, want 1 ticket deleted", n, err)
 	}
 	if _, err := st.Ticket("ACTIVE23"); err != nil {
 		t.Fatalf("ticket of an active session: %v", err)
+	}
+}
+
+// A usage ticket whose time ran out here stays until its valid_until, even
+// finished for 30 days: sent again by the controller, it must stay finished.
+// After valid_until, sent again with its time here at zero, it cannot open a
+// session either.
+func TestCleanKeepsTicketsUntilValidUntil(t *testing.T) {
+	st := open(t)
+	now := time.Unix(1_800_000_000, 0)
+	st.Adopt(identity)
+	usage := protocol.Ticket{Code: "USAGE234", TimeMode: protocol.TimeModeUsage, Minutes: 10, ValidUntil: now.Add(60 * 24 * time.Hour)}
+	st.SaveTickets([]protocol.Ticket{usage}, 1)
+	st.db.Exec(`UPDATE tickets SET seconds_used = 600, activated_at = ? WHERE code = 'USAGE234'`, now.Unix())
+	if _, err := st.Clean(now, 30*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	refusal := func(at time.Time) string {
+		t.Helper()
+		tk, err := st.Ticket("USAGE234")
+		if err != nil {
+			t.Fatalf("ticket at %v: %v", at, err)
+		}
+		return tk.State().Refusal(at)
+	}
+
+	later := now.Add(31 * 24 * time.Hour)
+	if n, err := st.Clean(later, 30*24*time.Hour); n != 0 || err != nil {
+		t.Fatalf("Clean 31 days later, before valid_until = %d, %v, want nothing deleted", n, err)
+	}
+	st.SaveTickets([]protocol.Ticket{usage}, 2) // another gateway's report gave it a new rev
+	if r := refusal(later); r != protocol.EndExpired {
+		t.Fatalf("ticket sent again 31 days later: refusal %q, want %q", r, protocol.EndExpired)
+	}
+
+	after := now.Add(61 * 24 * time.Hour)
+	if n, err := st.Clean(after, 30*24*time.Hour); n != 1 || err != nil {
+		t.Fatalf("Clean past valid_until = %d, %v, want 1 ticket deleted", n, err)
+	}
+	st.SaveTickets([]protocol.Ticket{usage}, 3)
+	if r := refusal(after); r != protocol.RefusedValidUntil {
+		t.Fatalf("ticket sent again past its valid_until: refusal %q, want %q", r, protocol.RefusedValidUntil)
 	}
 }
 
@@ -271,5 +318,110 @@ func TestMigrateOldDatabase(t *testing.T) {
 			t.Fatalf("old ticket %+v, %v", tk, err)
 		}
 		st.Close()
+	}
+}
+
+func TestOutbox(t *testing.T) {
+	st := open(t)
+	login := time.Unix(1_800_000_000, 0)
+	session := Session{TicketCode: "KLTCSWDC", MAC: "02:00:00:00:00:01", IP: "10.10.0.100", StartedAt: login}
+
+	// On its own, the gateway reports to no one.
+	st.CreateTickets(1, 60, 0, 0, 0)
+	tickets, _ := st.Tickets()
+	st.StartSession(Session{TicketCode: tickets[0].Code, MAC: session.MAC, IP: session.IP, StartedAt: login})
+	if events, err := st.Outbox(0, 10); len(events) != 0 || err != nil {
+		t.Fatalf("outbox of a gateway on its own: %v, %v", events, err)
+	}
+
+	st.Adopt(identity)
+	st.SaveTickets([]protocol.Ticket{syncTicket("KLTCSWDC")}, 1)
+	id, err := st.StartSession(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.AddUsage(Session{ID: id, TicketCode: "KLTCSWDC"}, 100, 200, 30)
+	if err := st.EndSession(id, login.Add(time.Minute), protocol.EndExpired, 5); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.Outbox(0, 10)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("outbox: %+v, %v, want 2 events", events, err)
+	}
+	start, end := events[0], events[1]
+	uid := start.Session.ID
+	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(uid) {
+		t.Fatalf("session id %q is not a random UUID", uid)
+	}
+	ended := login.Add(time.Minute)
+	wantStart := protocol.SessionReport{Seq: start.Seq, Event: protocol.EventStart, Session: protocol.Session{
+		ID: uid, TicketCode: "KLTCSWDC", MAC: session.MAC, IP: session.IP, StartedAt: login}}
+	wantEnd := protocol.SessionReport{Seq: start.Seq + 1, Event: protocol.EventEnd, Session: protocol.Session{
+		ID: uid, TicketCode: "KLTCSWDC", MAC: session.MAC, IP: session.IP, StartedAt: login, EndedAt: &ended,
+		EndReason: protocol.EndExpired, Seconds: 35, BytesUp: 100, BytesDown: 200}}
+	if !reflect.DeepEqual(start, wantStart) || !reflect.DeepEqual(end, wantEnd) {
+		t.Fatalf("outbox:\n%+v\n%+v\nwant\n%+v\n%+v", start, end, wantStart, wantEnd)
+	}
+
+	// Acked events go, and their seqs are never given again.
+	if err := st.AckOutbox(end.Seq); err != nil {
+		t.Fatal(err)
+	}
+	st.StartSession(session)
+	if events, _ := st.Outbox(0, 10); len(events) != 1 || events[0].Seq != end.Seq+1 {
+		t.Fatalf("outbox after the ack: %+v, want one event with seq %d", events, end.Seq+1)
+	}
+
+	// The controller stored events up to 100: the gateway's database came
+	// back from an old backup. Numbering goes on after 100.
+	if err := st.ResumeOutbox(100); err != nil {
+		t.Fatal(err)
+	}
+	st.StartSession(session)
+	if events, _ := st.Outbox(0, 10); len(events) != 1 || events[0].Seq != 101 {
+		t.Fatalf("outbox after resuming at 100: %+v, want one event with seq 101", events)
+	}
+	if err := st.ResumeOutbox(50); err != nil { // lower: changes nothing
+		t.Fatal(err)
+	}
+	if events, _ := st.Outbox(100, 10); len(events) != 1 {
+		t.Fatalf("outbox after resuming at 50: %+v", events)
+	}
+
+	// A new adoption drops the reports of the old identity, and a revoked
+	// gateway reports to no one.
+	st.Adopt(identity)
+	st.SaveTickets([]protocol.Ticket{syncTicket("KLTCSWDC")}, 1)
+	if events, _ := st.Outbox(0, 10); len(events) != 0 {
+		t.Fatalf("outbox after a new adoption: %+v", events)
+	}
+	st.Revoke(login)
+	st.StartSession(session)
+	if events, _ := st.Outbox(0, 10); len(events) != 0 {
+		t.Fatalf("outbox of a revoked gateway: %+v", events)
+	}
+}
+
+// Sessions from before the outbox get a UUID, for their end report.
+func TestMigrateSessionUIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`PRAGMA user_version = 1; DROP TABLE outbox;
+		ALTER TABLE sessions DROP COLUMN uid; ALTER TABLE sessions DROP COLUMN seconds;
+		INSERT INTO tickets (code, minutes, data_mb, down_kbps, up_kbps, created_at) VALUES ('A', 60, 0, 0, 0, 1);
+		INSERT INTO sessions (ticket_code, mac, ip, started_at) VALUES ('A', 'm', 'i', 1), ('A', 'm', 'i', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sessions, err := st.ActiveSessions()
+	if err != nil || len(sessions) != 2 || len(sessions[0].UID) != 36 || sessions[0].UID == sessions[1].UID {
+		t.Fatalf("sessions after the migration: %+v, %v", sessions, err)
 	}
 }

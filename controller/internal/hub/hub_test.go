@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -31,6 +32,31 @@ type fakeStore struct {
 	heartbeat []byte
 	tickets   []store.SyncTicket // of the site, by rev
 	acks      []int64
+	lastEvent int64                    // last outbox event stored
+	events    []protocol.SessionReport // applied
+	usage     []protocol.UsageReport
+	// shared makes usage reports give the site's tickets a new rev.
+	shared bool
+}
+
+func (f *fakeStore) ApplySessionReport(_ context.Context, _ string, r protocol.SessionReport, _ time.Time) (store.Applied, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Seq > f.lastEvent {
+		f.events = append(f.events, r)
+		f.lastEvent = r.Seq
+	}
+	return store.Applied{LastEventSeq: f.lastEvent}, nil
+}
+
+func (f *fakeStore) ApplyUsageReport(_ context.Context, _ string, r protocol.UsageReport, _ time.Time) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.usage = append(f.usage, r)
+	if f.shared {
+		return siteID, nil
+	}
+	return "", nil
 }
 
 func (f *fakeStore) GatewayByToken(_ context.Context, tokenHash []byte) (store.GatewayAuth, error) {
@@ -49,14 +75,17 @@ func (f *fakeStore) GatewayHello(_ context.Context, id, version string, clockSke
 		return store.Hello{}, store.ErrNotFound
 	}
 	f.skewMS = clockSkewMS
-	h := store.Hello{LastEventSeq: 5120, SiteTicketsRev: ticketsRev}
+	if f.lastEvent == 0 {
+		f.lastEvent = 5120
+	}
+	h := store.Hello{LastEventSeq: f.lastEvent, SiteTicketsRev: ticketsRev}
 	if n := len(f.tickets); n > 0 {
 		h.SiteTicketsRev = max(h.SiteTicketsRev, f.tickets[n-1].Rev)
 	}
 	return h, nil
 }
 
-func (f *fakeStore) TicketsPage(_ context.Context, site string, afterRev int64, limit int) ([]store.SyncTicket, error) {
+func (f *fakeStore) TicketsPage(_ context.Context, site, _ string, afterRev int64, limit int) ([]store.SyncTicket, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var page []store.SyncTicket
@@ -388,4 +417,81 @@ func waitOffline(t *testing.T, h *Hub) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("gateway still online")
+}
+
+func event(seq int64) protocol.SessionReport {
+	return protocol.SessionReport{Seq: seq, Event: protocol.EventStart, Session: protocol.Session{ID: fmt.Sprint(seq)}}
+}
+
+// wantAck waits for the next events.ack, answering nothing else.
+func wantAck(t *testing.T, conn *websocket.Conn, upto int64) {
+	t.Helper()
+	msg, err := receive(t, conn)
+	if ack, ok := msg.(protocol.EventsAck); err != nil || !ok || ack.Upto != upto {
+		t.Fatalf("got %#v, %v, want events.ack up to %d", msg, err, upto)
+	}
+}
+
+// The hub acks every 100 events, and an event it stored already changes
+// nothing (section 3.5).
+func TestEventsAckBatch(t *testing.T) {
+	h, st, srv := newHub(t, time.Now())
+	h.ackEvery = time.Hour
+	conn, welcome := connect(t, srv, time.Now())
+	if welcome.LastEventSeq != 5120 {
+		t.Fatalf("welcome %+v, want last_event_seq 5120", welcome)
+	}
+	for seq := int64(5121); seq <= 5350; seq++ {
+		write(t, conn, event(seq))
+	}
+	write(t, conn, event(5121)) // sent again
+	wantAck(t, conn, 5220)
+	wantAck(t, conn, 5320)
+	write(t, conn, protocol.Heartbeat{})
+	if msg, err := receive(t, conn); err != nil {
+		t.Fatal(err)
+	} else if _, ok := msg.(protocol.HeartbeatAck); !ok {
+		t.Fatalf("got %#v, want heartbeat.ack and no other events.ack", msg)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.events) != 230 || st.lastEvent != 5350 {
+		t.Fatalf("%d events applied up to %d, want 230 up to 5350", len(st.events), st.lastEvent)
+	}
+}
+
+// Fewer than 100 events are acked within a second, and the gateway's
+// welcome gives the last event stored.
+func TestEventsAckTimer(t *testing.T) {
+	h, _, srv := newHub(t, time.Now())
+	h.ackEvery = 50 * time.Millisecond
+	conn, _ := connect(t, srv, time.Now())
+	for seq := int64(5121); seq <= 5123; seq++ {
+		write(t, conn, event(seq))
+	}
+	wantAck(t, conn, 5123)
+	conn.CloseNow()
+	waitOffline(t, h)
+	if _, welcome := connect(t, srv, time.Now()); welcome.LastEventSeq != 5123 {
+		t.Fatalf("welcome after a reconnection %+v, want last_event_seq 5123", welcome)
+	}
+}
+
+// A usage report that gives a shared ticket a new rev sends it to the
+// site's gateways.
+func TestUsageReport(t *testing.T) {
+	_, st, srv := newHub(t, time.Now())
+	conn, _ := connect(t, srv, time.Now())
+	st.mu.Lock()
+	st.shared = true
+	st.mu.Unlock()
+	st.addTicket("AAAAAAAA", false)
+	report := protocol.UsageReport{Time: time.Now().UTC(), Sessions: []protocol.SessionUsage{{ID: "s1", Seconds: 60, BytesDown: 1 << 20}}}
+	write(t, conn, report)
+	wantSync(t, conn, 0, 1, false, "AAAAAAAA")
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.usage) != 1 || st.usage[0].Sessions[0] != report.Sessions[0] {
+		t.Fatalf("usage reports %+v", st.usage)
+	}
 }

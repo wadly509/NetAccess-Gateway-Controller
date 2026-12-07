@@ -193,6 +193,24 @@ func (s *Server) ticket(w http.ResponseWriter, r *http.Request, user store.User)
 	writeJSON(w, http.StatusOK, t)
 }
 
+// ticketSessions lists the sessions of a ticket, on every gateway of its site,
+// as their reports arrived.
+func (s *Server) ticketSessions(w http.ResponseWriter, r *http.Request, user store.User) {
+	sessions, err := s.store.TicketSessions(r.Context(), user.OrganizationID, ticketCode(r))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no such ticket")
+		return
+	}
+	if err != nil {
+		s.internalError(w, "ticket sessions", err)
+		return
+	}
+	if sessions == nil {
+		sessions = []store.Session{}
+	}
+	writeJSON(w, http.StatusOK, sessions)
+}
+
 // revokeTicket revokes a ticket. The site's gateways end its session and
 // refuse it once they get it.
 func (s *Server) revokeTicket(w http.ResponseWriter, r *http.Request, user store.User) {
