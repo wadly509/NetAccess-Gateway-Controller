@@ -1,0 +1,11 @@
+{{define "content"}}
+<p class="crumbs"><a href="/plans">Plan yo</a></p>
+<h1>Modifye {{.Data.Name}}</h1>
+<form class="panel" method="post" action="/plans/{{.Data.ID}}">
+  {{template "csrf" .}}
+  {{with .Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+  <p class="muted">Tikè ki deja kreye yo kenbe limit ak pri yo te genyen an.</p>
+  {{template "planfields" .Data.Form}}
+  <button class="btn">Anrejistre chanjman yo</button>
+</form>
+{{end}}

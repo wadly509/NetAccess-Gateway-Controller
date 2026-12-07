@@ -1148,6 +1148,8 @@ E2E a gen 2 konteynè gateway nan menm sit la, chak ak pwòp kliyan li.
 
 ### Etap 7: Dashboard
 
+> **Premye pati a fèt** (branch `dashboard`): login/logout (ak `POST /v1/logout`), sit, gateway (online/offline, dènye heartbeat, diferans lè, kòmand adopsyon ak anprent), plan, kreye ak enprime pakèt tikè, anile tikè, jeton CSRF, wòl yo, netwayaj `user_sessions`. Tès e2e 1 a 7 yo nan `make e2e-dashboard`. **Rete:** sesyon, grafik done pa è, `audit_log`, `tickets_rev` an reta, bouton anile gateway, `pin -browser` (tès 8).
+
 - **Paj yo:**
   - login;
   - sit;

@@ -1,0 +1,30 @@
+{{define "print"}}<!doctype html>
+<html lang="ht">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Data.Count}} tikè {{.Data.PlanName}} | {{.Data.SiteName}}</title>
+<link rel="stylesheet" href="{{static "style.css"}}">
+<script src="{{static "app.js"}}" defer></script>
+</head>
+<body>
+<div class="toolbar no-print">
+  <a href="/sites/{{.Data.SiteID}}">Retounen sou {{.Data.SiteName}}</a>
+  <p>{{.Data.Count}} tikè {{.Data.PlanName}}. Premye enpresyon: {{when .Data.Loc .Data.PrintedAt}}.</p>
+  <button class="btn" type="button" data-print>Enprime</button>
+</div>
+<div class="sheet">
+  {{range .Data.Tickets}}
+  <div class="ticket{{if .Revoked}} revoked{{end}}">
+    <div class="t-top"><span class="t-site">{{$.Data.SiteName}}</span><span class="t-price">{{htg .PriceHTG}}</span></div>
+    <div class="t-code">{{code .Code}}</div>
+    <div class="t-plan">{{$.Data.PlanName}}</div>
+    <div class="t-valid">Valid jiska {{when $.Data.Loc .ValidUntil}}</div>
+    <div class="t-help">Konekte sou WiFi a, louvri yon paj, epi tape kòd la.</div>
+    {{if .Revoked}}<div class="t-void">ANILE</div>{{end}}
+  </div>
+  {{end}}
+</div>
+</body>
+</html>
+{{end}}

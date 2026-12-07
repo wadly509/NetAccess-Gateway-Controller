@@ -1,0 +1,16 @@
+{{define "content"}}
+<div class="login">
+  <h1>NetAccess</h1>
+  <form class="panel" method="post" action="/login">
+    {{template "csrf" .}}
+    {{with .Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+    <label>Imèl
+      <input name="email" type="email" autocomplete="username" required value="{{.Data}}">
+    </label>
+    <label>Modpas
+      <input name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button class="btn btn-wide">Konekte</button>
+  </form>
+</div>
+{{end}}

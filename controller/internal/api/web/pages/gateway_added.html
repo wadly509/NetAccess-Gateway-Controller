@@ -1,0 +1,13 @@
+{{define "content"}}
+{{$d := .Data}}
+<p class="crumbs"><a href="/sites/{{$d.Site.ID}}">{{$d.Site.Name}}</a></p>
+<h1>Gateway {{$d.Name}} ajoute</h1>
+<p>Sou gateway la, kouri kòmand sa a. Kòd la mache yon sèl fwa, jiska {{$d.Expires}}.</p>
+<pre class="cmd">{{$d.Command}}</pre>
+<dl class="facts panel">
+  <div><dt>Kòd adopsyon</dt><dd class="code-big">{{$d.Code}}</dd></div>
+  {{with $d.Pin}}<div><dt>Anprent kontwolè a</dt><dd class="pin">{{.}}</dd></div>{{end}}
+</dl>
+<p class="note note-warn">Kopye kòmand lan kounye a: kòd la p ap parèt ankò. Si w pèdi l, ajoute gateway a yon lòt fwa.</p>
+<p><a class="btn" href="/sites/{{$d.Site.ID}}">Retounen sou {{$d.Site.Name}}</a></p>
+{{end}}

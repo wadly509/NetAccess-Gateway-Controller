@@ -1,0 +1,28 @@
+{{define "content"}}
+<h1>Sit yo</h1>
+{{with .Data.Sites}}
+<ul class="rows">
+  {{range .}}
+  <li>
+    <a class="row-link" href="/sites/{{.ID}}">
+      <span class="row-title">{{.Name}}</span>
+      <span class="row-meta">{{if .Active}}{{.Online}} sou {{len .Active}} gateway an liy{{else}}Pa gen gateway aktif{{end}}{{if .Pending}}, {{.Pending}} ap tann adopsyon{{end}}</span>
+    </a>
+  </li>
+  {{end}}
+</ul>
+{{else}}
+<p class="empty">Poko gen sit. {{if .Admin}}Kreye premye sit la anba a.{{else}}Mande yon admin kreye yon sit.{{end}}</p>
+{{end}}
+{{if .Admin}}
+<form class="panel" method="post" action="/sites">
+  <h2>Nouvo sit</h2>
+  {{template "csrf" .}}
+  {{with .Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+  <label>Non sit la
+    <input name="name" required maxlength="100" value="{{.Data.Name}}" placeholder="Pa egzanp: WiFi Delmas 33">
+  </label>
+  <button class="btn">Kreye sit la</button>
+</form>
+{{end}}
+{{end}}

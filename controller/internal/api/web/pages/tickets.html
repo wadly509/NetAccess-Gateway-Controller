@@ -1,0 +1,37 @@
+{{define "content"}}
+<h1>Chèche yon tikè</h1>
+<form class="panel search" method="get" action="/tickets">
+  <label>Kòd tikè a
+    <input name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" value="{{.Data.Query}}" placeholder="XXXX-XXXX">
+  </label>
+  <button class="btn">Chèche</button>
+</form>
+{{with .Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+{{with .Data.Ticket}}
+<div class="panel">
+  <div class="ticket-head">
+    <span class="code-big">{{code .Code}}</span>
+    <span class="st st-{{.StatusClass}}">{{.Status}}</span>
+  </div>
+  <dl class="facts">
+    <div><dt>Sit</dt><dd><a href="/sites/{{.SiteID}}">{{.SiteName}}</a></dd></div>
+    <div><dt>Pri</dt><dd>{{htg .PriceHTG}}</dd></div>
+    <div><dt>Dire</dt><dd>{{duration .Minutes}} {{if eq .TimeMode "usage"}}itilizasyon{{else}}kontini{{end}}</dd></div>
+    <div><dt>Done</dt><dd>{{mb .DataMB}}</dd></div>
+    <div><dt>Vitès</dt><dd>{{kbps .DownKbps}} / {{kbps .UpKbps}}</dd></div>
+    <div><dt>Valid jiska</dt><dd>{{when .Loc .ValidUntil}}</dd></div>
+    {{with .ActivatedAt}}<div><dt>Premye login</dt><dd>{{when $.Data.Ticket.Loc .}}</dd></div>{{end}}
+    {{with .Ends}}<div><dt>Tan an fini</dt><dd>{{when $.Data.Ticket.Loc .}}</dd></div>{{end}}
+    {{if eq .TimeMode "usage"}}<div><dt>Tan itilize</dt><dd>{{seconds .SecondsUsed}}</dd></div>{{end}}
+    <div><dt>Done itilize</dt><dd>{{bytes .BytesUsed}}</dd></div>
+    {{with .RevokedAt}}<div><dt>Anile</dt><dd>{{when $.Data.Ticket.Loc .}}</dd></div>{{end}}
+  </dl>
+  {{if and $.Admin (not .RevokedAt)}}
+  <form class="actions" method="post" action="/tickets/{{.Code}}/revoke" hx-boost="true" hx-confirm="Anile tikè {{code .Code}}? Moun ki genyen l lan p ap ka konekte ak li ankò.">
+    {{template "csrf" $}}
+    <button class="btn btn-danger">Anile tikè a</button>
+  </form>
+  {{end}}
+</div>
+{{end}}
+{{end}}

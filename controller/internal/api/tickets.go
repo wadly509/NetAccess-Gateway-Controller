@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,7 +159,7 @@ func (s *Server) createBatch(w http.ResponseWriter, r *http.Request, user store.
 	if req.ValidUntil != nil {
 		validUntil = *req.ValidUntil
 	}
-	b, err := s.store.CreateBatch(r.Context(), user, siteID, req.PlanID, req.Count, validUntil)
+	b, err := s.newBatch(r.Context(), user, siteID, req.PlanID, req.Count, validUntil)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "no such site")
@@ -170,14 +171,29 @@ func (s *Server) createBatch(w http.ResponseWriter, r *http.Request, user store.
 		s.internalError(w, "create ticket batch", err)
 		return
 	}
+	writeJSON(w, http.StatusCreated, b)
+}
+
+// newBatch creates a ticket batch, and sends its tickets at once to the
+// site's connected gateways. The API and the dashboard create batches with it.
+func (s *Server) newBatch(ctx context.Context, user store.User, siteID, planID string, count int, validUntil time.Time) (store.Batch, error) {
+	b, err := s.store.CreateBatch(ctx, user, siteID, planID, count, validUntil)
+	if err != nil {
+		return store.Batch{}, err
+	}
 	s.hub.TicketsChanged(siteID)
 	log.Printf("api: %s created %d tickets for site %s (batch %s)", user.Email, b.Count, siteID, b.ID)
-	writeJSON(w, http.StatusCreated, b)
+	return b, nil
 }
 
 // ticketCode is the code in the path, however it was typed.
 func ticketCode(r *http.Request) string {
-	return strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(r.PathValue("code")))
+	return normalizeCode(r.PathValue("code"))
+}
+
+// normalizeCode returns a ticket code as stored, however it was typed.
+func normalizeCode(code string) string {
+	return strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
 }
 
 func (s *Server) ticket(w http.ResponseWriter, r *http.Request, user store.User) {
@@ -214,7 +230,7 @@ func (s *Server) ticketSessions(w http.ResponseWriter, r *http.Request, user sto
 // revokeTicket revokes a ticket. The site's gateways end its session and
 // refuse it once they get it.
 func (s *Server) revokeTicket(w http.ResponseWriter, r *http.Request, user store.User) {
-	t, err := s.store.RevokeTicket(r.Context(), user, ticketCode(r), s.now())
+	t, err := s.cancelTicket(r.Context(), user, ticketCode(r))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "no such ticket")
@@ -226,7 +242,17 @@ func (s *Server) revokeTicket(w http.ResponseWriter, r *http.Request, user store
 		s.internalError(w, "revoke ticket", err)
 		return
 	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+// cancelTicket revokes a ticket, and tells the site's connected gateways at
+// once. The API and the dashboard revoke tickets with it.
+func (s *Server) cancelTicket(ctx context.Context, user store.User, code string) (store.Ticket, error) {
+	t, err := s.store.RevokeTicket(ctx, user, code, s.now())
+	if err != nil {
+		return store.Ticket{}, err
+	}
 	s.hub.TicketsChanged(t.SiteID)
 	log.Printf("api: ticket %s revoked by %s", t.Code, user.Email)
-	writeJSON(w, http.StatusOK, t)
+	return t, nil
 }

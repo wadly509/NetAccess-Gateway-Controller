@@ -1,0 +1,91 @@
+{{define "content"}}
+{{$site := .Data.Site}}
+<p class="crumbs"><a href="/sites">Sit yo</a></p>
+<h1>{{$site.Name}}</h1>
+
+<section>
+  <h2>Gateway yo</h2>
+  {{template "gateways" .Data.Gateways}}
+  {{if .Admin}}
+  <form class="panel" method="post" action="/sites/{{$site.ID}}/gateways">
+    <h2>Ajoute yon gateway</h2>
+    {{template "csrf" .}}
+    {{with .Data.GatewayForm.Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+    <label>Non gateway a
+      <input name="name" required maxlength="100" value="{{.Data.GatewayForm.Name}}" placeholder="Pa egzanp: Gateway lakou a">
+    </label>
+    <button class="btn">Ajoute gateway a</button>
+  </form>
+  {{end}}
+</section>
+
+<section>
+  <h2>Kreye yon pakèt tikè</h2>
+  {{if .Data.Plans}}
+  <form class="panel" method="post" action="/sites/{{$site.ID}}/batches">
+    {{template "csrf" .}}
+    {{with .Data.BatchForm.Error}}<p class="note note-error" role="alert">{{.}}</p>{{end}}
+    <label>Plan
+      <select name="plan_id" required>
+        {{range .Data.Plans}}<option value="{{.ID}}"{{if eq .ID $.Data.BatchForm.PlanID}} selected{{end}}>{{.Name}} ({{htg .PriceHTG}})</option>{{end}}
+      </select>
+    </label>
+    <div class="fields">
+      <label>Konbyen tikè
+        <input name="count" type="number" min="1" max="10000" inputmode="numeric" required value="{{.Data.BatchForm.Count}}">
+      </label>
+      <label>Valid jiska
+        <input name="valid_until" type="date" value="{{.Data.BatchForm.ValidUntil}}">
+        <small>Si w pa chwazi yon dat, tikè yo valid 90 jou.</small>
+      </label>
+    </div>
+    <button class="btn">Kreye epi enprime</button>
+  </form>
+  {{else}}
+  <p class="empty">Poko gen plan. {{if .Admin}}<a href="/plans">Kreye yon plan</a> anvan.{{else}}Mande yon admin kreye yon plan.{{end}}</p>
+  {{end}}
+</section>
+
+<section>
+  <h2>Dènye pakèt yo</h2>
+  {{with .Data.Batches}}
+  <ul class="rows">
+    {{range .}}
+    <li>
+      <div class="grow">
+        <span class="row-title">{{.Count}} tikè {{.PlanName}}, {{htg .PriceHTG}}</span>
+        <span class="row-meta">Valid jiska {{date $.Data.Loc .ValidUntil}}. Kreye {{when $.Data.Loc .CreatedAt}} pa {{.CreatedBy}}{{if not .PrintedAt}}. Poko enprime{{end}}.</span>
+      </div>
+      <a class="btn btn-quiet" href="/batches/{{.ID}}/print">{{if .PrintedAt}}Enprime ankò{{else}}Enprime{{end}}</a>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="empty">Poko gen pakèt tikè pou sit sa a.</p>
+  {{end}}
+</section>
+{{end}}
+
+{{/* The site's gateways. htmx reloads them every 30 s, the heartbeat's period. */}}
+{{define "gateways"}}
+<div id="gateways" hx-get="/sites/{{.SiteID}}/gateways" hx-trigger="every 30s" hx-swap="outerHTML">
+  {{range .Rows}}
+  <div class="gw">
+    <div class="gw-head">
+      <span class="gw-name">{{.Name}}</span>
+      <span class="st st-{{.State}}">{{gatewayState .State}}</span>
+    </div>
+    <dl class="facts">
+      {{if eq .State "pending"}}<div><dt>Kòd adopsyon an mache jiska</dt><dd>{{.Expires}}</dd></div>{{end}}
+      {{if .Seen}}<div><dt>Dènye heartbeat</dt><dd title="{{.SeenAt}}">{{.Seen}}</dd></div>{{end}}
+      {{if .Skew}}<div><dt>Diferans lè</dt><dd{{if .SkewAlert}} class="warn"{{end}}>{{.Skew}}</dd></div>{{end}}
+      {{with .Version}}<div><dt>Vèsyon</dt><dd>{{.}}</dd></div>{{end}}
+      {{with .Hostname}}<div><dt>Machin</dt><dd>{{.}}</dd></div>{{end}}
+    </dl>
+    {{if .SkewAlert}}<p class="note note-warn">Lè gateway sa a pa dakò ak lè kontwolè a. Tikè an mòd kontini ka fini twò bonè oswa twò ta. Tcheke NTP sou gateway la.</p>{{end}}
+  </div>
+  {{else}}
+  <p class="empty">Poko gen gateway nan sit sa a.</p>
+  {{end}}
+</div>
+{{end}}
