@@ -11,8 +11,10 @@
 #    start the gateway from an SSH session.
 # 4. The gateway adopts the controller at https://127.0.0.1 and comes online.
 # 5. A second run changes neither the configs nor the pin.
-# 6. netaccess-backup, then the restore of docs/enstalasyon.md: the pin, the
-#    owner's login and the gateway's adoption come back.
+# 6. netaccess-backup and its copy to another device: a USB key that is not
+#    mounted, then mounted, then a user of another machine over SSH. Then the
+#    restore of docs/enstalasyon.md from the copy over SSH: the pin, the
+#    owner's login and the gateway's adoption come back, and the copies stay.
 set -euo pipefail
 cd /opt/netaccess
 
@@ -67,6 +69,15 @@ field() { sed -nE 's/.*"'"$1"'":"?([^",}]*)"?.*/\1/p' <<<"$body"; }
 sql() { runuser -u postgres -- psql -XAtq -d netaccess -c "$1"; }
 get_pin() { runuser -u "$ctrl_user" -- netaccess-controller pin; }
 main_user() { stat -c %U "/proc/$(systemctl show -p MainPID --value "$1")"; }
+
+# wait_healthz waits for the controller to answer after a start.
+wait_healthz() {
+  for _ in $(seq 30); do
+    [[ $(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/healthz) == 200 ]] && return 0
+    sleep 1
+  done
+  fail "the controller does not answer /healthz"
+}
 
 login() {
   api POST /v1/login '{"email": "admin@example.com", "password": "correct horse battery"}'
@@ -176,24 +187,70 @@ wait_online
 pass "a second run keeps the configs and the pin, and the gateway comes back online"
 
 # 6.
-systemctl start netaccess-backup.service || fail "netaccess-backup.service"
-[[ $(stat -c %a /var/backups/netaccess) == 700 ]] || fail "/var/backups/netaccess is not 700"
-b=$(find /var/backups/netaccess -mindepth 1 -maxdepth 1 -name '20*' -type d)
-[[ -n $b && $(wc -l <<<"$b") == 1 ]] || fail "backups: '$b'"
+backups=/var/backups/netaccess
+dropin=/etc/systemd/system/netaccess-backup.service.d/override.conf
+# list_backups DIR prints the backup directories of DIR, oldest first.
+list_backups() { find "$1" -mindepth 1 -maxdepth 1 -name '20*' -type d | sort; }
+# copy_to DEST sets NETACCESS_BACKUP_COPY_TO as systemctl edit does in
+# docs/enstalasyon.md. Backups are named by the second.
+copy_to() {
+  mkdir -p "${dropin%/*}"
+  printf '[Service]\nEnvironment=NETACCESS_BACKUP_COPY_TO=%s\n' "$1" >$dropin
+  systemctl daemon-reload
+  sleep 1
+}
+
+# The mount point of a USB key that is not mounted, on the system disk.
+mkdir /mnt/usb
+out=$(NETACCESS_BACKUP_COPY_TO=/mnt/usb /usr/local/sbin/netaccess-backup 2>&1) &&
+  fail "the copy to /mnt/usb, not mounted, succeeded: $out"
+[[ $out == *"/mnt/usb is on the same disk as the system"* ]] || fail "copy to /mnt/usb, not mounted: $out"
+[[ -z $(ls -A /mnt/usb) ]] || fail "the backup was copied to the system disk: $(ls -A /mnt/usb)"
+[[ $(stat -c %a $backups) == 700 ]] || fail "$backups is not 700"
+[[ $(list_backups $backups | wc -l) == 1 ]] || fail "backups: $(ls -A $backups)"
+pass "with the USB key not mounted, the backup is made, not copied, and the error says why"
+
+mount -t tmpfs usb /mnt/usb
+copy_to /mnt/usb
+systemctl start netaccess-backup.service || fail "netaccess-backup.service with the USB key"
+[[ $(list_backups $backups | wc -l) == 2 ]] || fail "backups: $(ls -A $backups)"
+diff -r $backups /mnt/usb >/dev/null || fail "the copy on the USB key differs from the backups"
+b=$(list_backups $backups | tail -n 1)
 for f in netaccess.pgdump controller-data.tar.gz gateway.db etc-netaccess.tar.gz; do
   [[ -s $b/$f ]] || fail "$b/$f is missing"
 done
 pg_restore -l "$b/netaccess.pgdump" | grep -q 'TABLE DATA public gateways' || fail "the dump has no gateways"
 tar -tzf "$b/controller-data.tar.gz" | grep -qx "${ctrl_data#/}/tls.key" || fail "controller-data.tar.gz has no tls.key"
 [[ $(sqlite3 "$b/gateway.db" 'PRAGMA integrity_check') == ok ]] || fail "the gateway.db copy is damaged"
-pass "netaccess-backup: $(cd "$b" && echo *) in $b"
+pass "netaccess-backup: $(cd "$b" && echo *); the USB key has it and the backup of the failed copy"
 
-# Everything is lost, then restored as docs/enstalasyon.md says.
+# Another machine over SSH: here the user kopi of this one, as in
+# docs/enstalasyon.md.
+useradd -m kopi
+install -d -m 700 /root/.ssh
+ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519
+install -d -m 700 -o kopi -g kopi /home/kopi/.ssh
+install -m 600 -o kopi -g kopi /root/.ssh/id_ed25519.pub /home/kopi/.ssh/authorized_keys
+ssh -o StrictHostKeyChecking=accept-new kopi@127.0.0.1 true || fail "ssh kopi@127.0.0.1"
+copy=/home/kopi/netaccess
+copy_to kopi@127.0.0.1:netaccess
+systemctl start netaccess-backup.service || fail "netaccess-backup.service over SSH"
+[[ $(list_backups $copy | wc -l) == 3 ]] || fail "copies over SSH: $(ls -A $copy)"
+diff -r $backups $copy >/dev/null || fail "the copy over SSH differs from the backups"
+if [[ -n $(find $copy ! -user kopi) || -n $(find $copy -type f ! -perm 600) || -n $(find $copy -type d ! -perm 700) ]]; then
+  fail "the copy over SSH: $(ls -lR $copy)"
+fi
+pass "over SSH, the copy has the 3 backups, files 600 and directories 700 of kopi"
+
+# Everything is lost, the backups too, then restored as docs/enstalasyon.md
+# says, from the copy over SSH.
 systemctl stop netaccess-controller netaccess-gateway
 runuser -u postgres -- dropdb netaccess
-rm -r $ctrl_data /etc/netaccess
+rm -r $ctrl_data /etc/netaccess $backups
 rm -f $gw_data/gateway.db*
 
+rsync -rt "kopi@127.0.0.1:netaccess/${b##*/}" /root/ || fail "rsync from the copy over SSH"
+b=/root/${b##*/}
 tar -C / -xzf "$b/etc-netaccess.tar.gz"
 tar -C / -xzf "$b/controller-data.tar.gz"
 runuser -u postgres -- createdb -O "$ctrl_user" netaccess
@@ -205,7 +262,15 @@ systemctl start netaccess-controller netaccess-gateway
 [[ $(stat -c '%a %U %G' $ctrl_conf) == "640 root $ctrl_user" ]] || fail "restored controller.json: $(stat -c '%a %U %G' $ctrl_conf)"
 [[ $(get_pin) == "$pin" ]] || fail "the pin changed after the restore"
 rm -f /root/jar
+wait_healthz
 login
 wait_online
 netaccess-gateway tickets list >/dev/null || fail "tickets list on the restored gateway.db"
-pass "restore: same configs and pin, the owner logs in, the gateway is still adopted and online"
+pass "restore from the copy: same configs and pin, the owner logs in, the gateway is still adopted and online"
+
+# The restored machine has a single backup, and the copies of before stay.
+sleep 1
+systemctl start netaccess-backup.service || fail "netaccess-backup.service after the restore"
+[[ $(list_backups $backups | wc -l) == 1 ]] || fail "backups after the restore: $(ls -A $backups)"
+[[ $(list_backups $copy | wc -l) == 4 ]] || fail "copies over SSH after the restore: $(ls -A $copy)"
+pass "after the restore, the new backup joins the 3 copies of before over SSH"

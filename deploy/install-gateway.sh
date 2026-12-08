@@ -87,7 +87,7 @@ elif ((opts)); then
   warn "$conf exists and stays as it is: the options only make the config of a first install"
 fi
 
-apt_install nftables iproute2 dnsmasq-base sqlite3 ca-certificates
+apt_install nftables iproute2 dnsmasq-base sqlite3 ca-certificates rsync
 if [[ ! -f $conf ]]; then
   log "writing $conf"
   install -d -m 755 /etc/netaccess

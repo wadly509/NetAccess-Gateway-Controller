@@ -8,12 +8,24 @@
 # Each backup is a directory of $NETACCESS_BACKUP_DIR (/var/backups/netaccess),
 # readable by root only. Backups older than $NETACCESS_BACKUP_KEEP_DAYS days
 # (14) are deleted.
+#
+# With $NETACCESS_BACKUP_COPY_TO, a mounted directory (/mnt/usb/netaccess) or
+# an rsync destination over SSH (user@host:directory), the backups are then
+# copied to another device. The copy gets every backup it lacks, so it catches
+# up after a failure, and nothing on it is ever deleted: a machine that lost
+# its backups, or a new one that starts with none, cannot erase the copies.
 set -euo pipefail
 umask 077
 
 dest=${NETACCESS_BACKUP_DIR:-/var/backups/netaccess}
 keep_days=${NETACCESS_BACKUP_KEEP_DAYS:-14}
+copy_to=${NETACCESS_BACKUP_COPY_TO:-}
 etc=/etc/netaccess
+
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
 
 # config_value FILE KEY DEFAULT prints the string value of KEY in a config
 # file, or DEFAULT when it has none. The configs keep one key per line.
@@ -49,3 +61,21 @@ tar -czf "$work/etc-netaccess.tar.gz" "${etc#/}"
 mv "$work" "$dest/$name"
 find "$dest" -mindepth 1 -maxdepth 1 -name '20*' -type d -mtime +"$keep_days" -exec rm -rf {} +
 echo "backup: $dest/$name"
+
+[[ -n $copy_to ]] || exit 0
+if [[ $copy_to == /* ]]; then
+  [[ -d $copy_to ]] || fail "$copy_to does not exist: is the disk mounted? Create the directory once it is"
+  # An unmounted USB key leaves its mount point, an empty directory of the
+  # system disk: copying there would save nothing.
+  dev=$(stat -c %d "$copy_to")
+  if [[ $dev == "$(stat -c %d /)" || $dev == "$(stat -c %d "$dest")" ]]; then
+    fail "$copy_to is on the same disk as the system or $dest: is the disk mounted?"
+  fi
+elif ! [[ $copy_to =~ ^[^/:]+: ]]; then
+  fail "NETACCESS_BACKUP_COPY_TO must be a mounted directory (/mnt/usb/netaccess) or user@host:directory"
+fi
+# -rt without -p, -o and -g, and a modify window of 1 second, also suit a USB
+# key in FAT. New files keep the 600 and 700 modes of the backups.
+rsync -rt --modify-window=1 --exclude='/.partial-*' -e 'ssh -o BatchMode=yes' "$dest/" "$copy_to/" ||
+  fail "the backup is in $dest/$name, but the copy to $copy_to failed"
+echo "copied to $copy_to"

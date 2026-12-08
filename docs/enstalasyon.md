@@ -189,7 +189,7 @@ Chak backup se yon dosye `/var/backups/netaccess/<dat>`, pa egzanp `2026-12-07T0
 - Fè yon backup touswit: `sudo systemctl start netaccess-backup`.
 - Wè sa k pase: `systemctl list-timers netaccess-backup.timer` ak `journalctl -u netaccess-backup`.
 
-**Kopye backup yo yon lòt kote.** Si disk la (oswa kat SD Raspberry Pi a) mouri, backup ki sou li yo mouri avè l. Pou mete yo sou yon kle USB, oswa pou kenbe yo plis jou:
+Paramèt backup yo mete ak `systemctl edit`:
 
 ```sh
 sudo systemctl edit netaccess-backup.service
@@ -197,9 +197,81 @@ sudo systemctl edit netaccess-backup.service
 
 ```ini
 [Service]
-Environment=NETACCESS_BACKUP_DIR=/mnt/usb/netaccess
 Environment=NETACCESS_BACKUP_KEEP_DAYS=30
+Environment=NETACCESS_BACKUP_COPY_TO=/mnt/usb/netaccess
 ```
+
+- `NETACCESS_BACKUP_KEEP_DAYS`: konbyen jou pou kenbe backup yo (14 pa defo).
+- `NETACCESS_BACKUP_COPY_TO`: kote pou kopye yo (seksyon anba a).
+
+### Kopi sou yon lòt aparèy
+
+Backup yo nan `/var/backups/netaccess`, sou menm disk ak sistèm nan. Si disk la (oswa kat SD Raspberry Pi a) mouri, oswa si yo vòlè machin nan, backup yo ale avè l.
+
+Pou kontwolè a, sa grav anpil: backup la se sèl lòt kote ki gen **kle TLS la**. San kle sa a, nouvo kontwolè a fè yon lòt kle, kidonk yon lòt anprent, e gateway yo refize konekte avè l. Lè sa a, fòk ou **adopte tout gateway yo ankò**, youn pa youn:
+- yon nouvo kòd pou chak gateway;
+- `netaccess-gateway adopt` sou chak gateway, sou plas oswa pa SSH;
+- `adopt` efase tikè lokal ak sesyon gateway la.
+
+Avèk `NETACCESS_BACKUP_COPY_TO`, chak backup kopye sou yon lòt aparèy:
+
+- **yon dosye monte**, pa egzanp yon kle USB: `/mnt/usb/netaccess`;
+- **yon lòt machin pa SSH** (rsync): `kopi@192.168.1.20:netaccess`.
+
+Kijan kopi a mache:
+
+- **Li fèt apre backup lokal la.** Si l echwe (kle a pa monte, lòt machin nan etenn), backup lokal la la kanmenm, men sèvis la parèt an echèk nan `systemctl status netaccess-backup`, ak rezon an nan `journalctl -u netaccess-backup`. Pwochen fwa, kopi a pran tout backup ki manke yo.
+- **Kopi a pa janm efase anyen.** Konsa, yon machin ki pèdi backup li yo, oswa yon nouvo machin ki kòmanse san backup, pa ka efase kopi yo. Se ou ki efase sa w pa bezwen ankò, pa egzanp sa ki gen plis pase 90 jou:
+  ```sh
+  sudo find /mnt/usb/netaccess -mindepth 1 -maxdepth 1 -name '20*' -mtime +90 -exec rm -r {} +
+  ```
+- Kopi a gen kle TLS la ak token yo, menm jan ak backup yo: kenbe kle USB la, oswa lòt machin nan, an sekirite.
+- Si plizyè machin (pa egzanp yon gateway ak yon kontwolè) kopye sou menm aparèy, bay chak yon dosye pa l.
+
+#### Kle USB
+
+1. Branche kle a, epi jwenn `UUID` li ak `lsblk -f`.
+2. Ajoute yon liy nan `/etc/fstab` (ak UUID pa w la), pou kle a monte chak fwa machin nan demare:
+   ```
+   UUID=1234-ABCD  /mnt/usb  auto  nofail  0  0
+   ```
+   Avèk `nofail`, machin nan demare menm si kle a pa la.
+3. Monte l, epi kreye dosye a:
+   ```sh
+   sudo systemctl daemon-reload
+   sudo mkdir -p /mnt/usb
+   sudo mount /mnt/usb
+   sudo mkdir /mnt/usb/netaccess
+   ```
+4. Mete `NETACCESS_BACKUP_COPY_TO=/mnt/usb/netaccess` (pi wo a), epi teste:
+   ```sh
+   sudo systemctl start netaccess-backup && ls /mnt/usb/netaccess
+   ```
+
+Lè kle a pa monte, `/mnt/usb` se yon dosye vid sou disk sistèm nan. Script la refize kopye la ("is the disk mounted?").
+
+#### Yon lòt machin pa SSH
+
+Sou lòt machin nan (Linux ak SSH), enstale rsync epi kreye yon itilizatè pou kopi yo. `adduser` mande yon modpas:
+
+```sh
+sudo apt install rsync
+sudo adduser kopi
+```
+
+Sou machin NetAccess la, bay root yon kle SSH. Sèvis backup la kouri kòm root, kidonk se kle root li sèvi.
+
+```sh
+sudo apt install openssh-client                # si kòmand ssh la pa la
+sudo ssh-keygen -t ed25519                     # si /root/.ssh/id_ed25519 pa egziste; pa mete passphrase
+sudo ssh-copy-id kopi@192.168.1.20             # li mande modpas kopi a yon fwa
+sudo ssh kopi@192.168.1.20 true                # reponn "yes" pou aksepte kle lòt machin nan
+```
+
+- Pa mete passphrase sou kle a: sèvis la pa ka tape l.
+- Dènye kòmand lan pa dwe mande anyen ankò. Sèvis la pa ka reponn kesyon, kidonk koneksyon an echwe si gen yon kesyon.
+
+Apre sa, mete `NETACCESS_BACKUP_COPY_TO=kopi@192.168.1.20:netaccess` (pi wo a), epi teste ak `sudo systemctl start netaccess-backup`. `netaccess` se dosye `/home/kopi/netaccess` sou lòt machin nan: rsync kreye l.
 
 ## 10. Retabli
 
@@ -211,9 +283,19 @@ cd /
 b=/var/backups/netaccess/2026-12-07T030512
 ```
 
+Si backup yo pa sou machin nan ankò, pran youn sou kopi a ([Kopi sou yon lòt aparèy](#kopi-sou-yon-lòt-aparèy)):
+
+```sh
+# kle USB la, monte sou machin nan:
+b=/mnt/usb/netaccess/2026-12-07T030512
+# oswa lòt machin nan (rsync dwe enstale: apt install rsync):
+rsync -rt kopi@192.168.1.20:netaccess/2026-12-07T030512 /root/
+b=/root/2026-12-07T030512
+```
+
 ### Sou yon nouvo machin
 
-1. Kopye dosye backup la sou machin nan, epi retabli konfig yo:
+1. Pran dosye backup la (pi wo a), epi retabli konfig yo:
    ```sh
    tar -C / -xzf $b/etc-netaccess.tar.gz
    ```
@@ -280,9 +362,14 @@ Tès la kouri sou Mac la. Li bezwen Docker (Colima) ak entènèt, epi l pran ape
    - san SSH, toude sèvis yo kouri, epi `/healthz` reponn atravè firewall gateway la.
 4. Gateway la adopte `https://127.0.0.1` ak anprent lan, epi l parèt online.
 5. Yon dezyèm enstalasyon pa chanje ni konfig yo ni anprent lan.
-6. Backup, epi retablisman jan seksyon 10 di a:
+6. Backup ak kopi:
+   - ak yon kle USB ki pa monte, backup la fèt, men kopi a refize;
+   - kle a monte: kopi a gen backup la, ak sa kopi echwe a;
+   - pa SSH: kopi a gen tout backup yo, mòd 600, sou kont `kopi`.
+7. Retablisman jan seksyon 10 di a, ak backup la pran sou kopi SSH la:
    - menm konfig yo ak menm anprent lan;
    - pwopriyetè a ka login;
-   - gateway la toujou adopte e online.
+   - gateway la toujou adopte e online;
+   - nouvo backup la ajoute sou kopi yo, li pa efase yo.
 
 Se pa `make e2e`: tès sa a pa teste DHCP, DNS ak portal la. Se `make e2e` nan `gateway/` ki teste yo.

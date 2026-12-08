@@ -119,7 +119,7 @@ elif ((opts)); then
   warn "$conf exists and stays as it is: the options only make the config of a first install"
 fi
 
-apt_install postgresql-17 ca-certificates curl
+apt_install postgresql-17 ca-certificates curl rsync
 if ! id -u "$user" >/dev/null 2>&1; then
   log "creating the system user $user"
   useradd --system --user-group --home-dir "$data_dir" --no-create-home --shell /usr/sbin/nologin "$user"
