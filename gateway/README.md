@@ -82,6 +82,7 @@ sudo systemctl restart netaccess-gateway
 - **Tikè**: `adopt` efase tikè lokal yo ak sesyon yo, epi kontwolè a voye tikè sit la (`tickets.sync`, paj 1000 tikè). Nouvo tikè ak tikè anile rive touswit si gateway la konekte, oswa lè l rekonekte. Yon gateway adopte refize `tickets create`.
 - **Anile**: se sèlman lè kontwolè a voye kòd fèmen `4001` (oswa `error revoked`) sou yon koneksyon otantifye. Gateway la efase token li ak tikè ki poko aktive, sesyon aktif yo kontinye, men tout nouvo login jwenn "Gateway sa a pa aktive.", menm apre yon rekòmansman. Yon nouvo `adopt` retire eta sa a.
 - **Rapò**: chak sesyon ki kòmanse oswa fini ekri yon evènman nan tab `outbox` la, nan menm tranzaksyon ak sesyon an. Gateway la voye yo bay kontwolè a an lòd, epi l efase yo sèlman apre `events.ack`. Si l offline (menm si l rekòmanse), evènman yo tann nan `gateway.db`. Chak minit, li voye total sesyon aktif yo tou (`usage.report`).
+- **Config**: kontwolè a voye config sit la (`config.push`): walled garden, `block_tethering` ak plan yo. Li ranplase `walled_garden` ak `block_tethering` fichye `gateway.json` la. Gateway la aplike sèlman sa ki chanje, san koupe sesyon yo: li rekòmanse sèlman rezolvè captive la, epi l ranplase sèlman chèn nftables `from_client` la. Si yon etap echwe, li kenbe ansyen config la epi l reponn `ok: false`. Li kenbe dènye config la nan `gateway.db`, menm apre yon rekòmansman san kontwolè.
 - **HTTP 401** (kontwolè a pa konnen token an, pa egzanp apre yo retabli baz done l): gateway la **pa** anile. Li kenbe token an ak tikè li yo, login yo kontinye, li ekri yon avètisman nan log la epi l eseye ankò chak èdtan. Lè kontwolè a rekonèt li ankò, li retounen nòmal.
 
 ## Tikè
@@ -97,6 +98,7 @@ sudo netaccess-gateway tickets list
 - Lè l demare epi chak jou, gateway la efase tikè ki fini depi plis pase 30 jou e ki gen `valid_until` ki pase (anvan sa, yo jwenn "Tikè sa a ekspire."). Yon tikè lokal pa gen `valid_until`, kidonk li efase apre 30 jou.
 - **Mòd itilizasyon** (tikè kontwolè a sèlman): tan an konte sèlman pandan yon sesyon aktif, ak revèy monotonik la. Tan pandan gateway la etenn pa konte. Tan yo itilize sou lòt gateway sit la (`seconds_elsewhere`) konte tou.
   - Paj "Ou konekte" a gen yon bouton **Kanpe** (`POST /pause`): sesyon an fini ak `paused`, e paj la montre tan ki rete a.
+  - Portal la refize (`403`) yon `POST` (`/login`, `/continue`, `/pause`) ki pa soti nan pwòp paj li: `Origin` (oswa `Referer`, si pa gen `Origin`) dwe `http://<lan_ip>`.
   - Portal la sonje kòd la nan yon cookie (`code`, `HttpOnly`, `SameSite=Lax`, jiska `valid_until`). Bouton **Kontinye** a (`POST /continue`) rekonekte san kòd la. Fòm kòd la toujou la si navigatè a efase cookie a.
   - **Kanpe otomatik:** sesyon an fini ak `idle` apre `idle_pause_minutes` minit youn dèyè lòt ak mwens pase `idle_threshold_kb_per_min` KB (toude direksyon). `0` minit = janm.
   - Apre `valid_until`, yon tikè an pòz pa ka rekonekte, men yon sesyon ki aktif kontinye jiska limit li.

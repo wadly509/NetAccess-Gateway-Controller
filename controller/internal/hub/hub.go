@@ -30,6 +30,8 @@ type Store interface {
 	GatewayHeartbeat(ctx context.Context, id string, data []byte, clockSkewMS int64, now time.Time) error
 	TicketsPage(ctx context.Context, siteID, gatewayID string, afterRev int64, limit int) ([]store.SyncTicket, error)
 	GatewayTicketsAck(ctx context.Context, id string, rev int64) error
+	SiteConfig(ctx context.Context, siteID string) (protocol.ConfigPush, error)
+	GatewayConfigAck(ctx context.Context, id string, ack protocol.ConfigAck) error
 	ApplySessionReport(ctx context.Context, gatewayID string, r protocol.SessionReport, now time.Time) (store.Applied, error)
 	ApplyUsageReport(ctx context.Context, gatewayID string, r protocol.UsageReport, now time.Time) (string, error)
 }
@@ -67,6 +69,7 @@ type gateway struct {
 	siteID  string
 	conn    *websocket.Conn
 	tickets chan struct{} // the site's tickets changed
+	config  chan struct{} // the site's config may have changed
 }
 
 func New(st Store) *Hub {
@@ -103,6 +106,36 @@ func (h *Hub) TicketsChanged(siteID string) {
 			default: // already told
 			}
 		}
+	}
+}
+
+// ConfigChanged tells the connected gateways of the site that its config
+// changed, after the change was committed. Each one gets a config.push.
+func (h *Hub) ConfigChanged(siteID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, g := range h.conns {
+		if g.siteID == siteID {
+			tell(g.config)
+		}
+	}
+}
+
+// PlansChanged tells every connected gateway that the plans changed, after
+// the change was committed. config.push carries the plans: each gateway whose
+// site's config_rev went up gets one.
+func (h *Hub) PlansChanged() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, g := range h.conns {
+		tell(g.config)
+	}
+}
+
+func tell(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default: // already told
 	}
 }
 
@@ -150,7 +183,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		revoke(conn)
 		return
 	}
-	g := &gateway{id: gw.ID, siteID: gw.SiteID, conn: conn, tickets: make(chan struct{}, 1)}
+	g := &gateway{id: gw.ID, siteID: gw.SiteID, conn: conn, tickets: make(chan struct{}, 1), config: make(chan struct{}, 1)}
 	h.add(g)
 	defer h.remove(g)
 	err = h.serve(context.Background(), g)
@@ -247,6 +280,11 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 		}
 	}()
 
+	// The rev of the config the gateway has, or was last sent.
+	configSent := hello.ConfigRev
+	if err := h.sendConfig(ctx, g, &configSent); err != nil {
+		return err
+	}
 	sync := ticketSync{acked: hello.TicketsRev}
 	if hello.TicketsRev == 0 {
 		sync.firstUpTo = info.SiteTicketsRev
@@ -270,6 +308,11 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 		select {
 		case <-acks.C:
 			if err := ackEvents(); err != nil {
+				return err
+			}
+			continue
+		case <-g.config:
+			if err := h.sendConfig(ctx, g, &configSent); err != nil {
 				return err
 			}
 			continue
@@ -314,6 +357,15 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 			if err := h.sendTickets(ctx, g, &sync); err != nil {
 				return err
 			}
+		case protocol.ConfigAck:
+			if err := h.store.GatewayConfigAck(ctx, id, m); err != nil {
+				return err
+			}
+			if m.OK {
+				log.Printf("hub: gateway %s applied config rev %d", id, m.Rev)
+			} else {
+				log.Printf("hub: gateway %s refused config rev %d: %s", id, m.Rev, m.Error)
+			}
 		case protocol.SessionReport:
 			a, err := h.store.ApplySessionReport(ctx, id, m, h.now())
 			if err != nil {
@@ -342,6 +394,25 @@ func (h *Hub) serve(ctx context.Context, g *gateway) error {
 			log.Printf("hub: gateway %s: %s ignored", id, r.msg.Type())
 		}
 	}
+}
+
+// sendConfig sends the site's config if its rev is not the one the gateway
+// has, or was last sent: a config.push is a complete state, so a gateway
+// whose rev is ahead, after a database restore, gets it too.
+func (h *Hub) sendConfig(ctx context.Context, g *gateway, sent *int64) error {
+	c, err := h.store.SiteConfig(ctx, g.siteID)
+	if err != nil {
+		return fmt.Errorf("config of site %s: %w", g.siteID, err)
+	}
+	if c.Rev == *sent {
+		return nil
+	}
+	if err := send(ctx, g.conn, c); err != nil {
+		return err
+	}
+	*sent = c.Rev
+	log.Printf("hub: gateway %s: config.push of rev %d", g.id, c.Rev)
+	return nil
 }
 
 // sendTickets sends the next page of the site's tickets the gateway lacks,

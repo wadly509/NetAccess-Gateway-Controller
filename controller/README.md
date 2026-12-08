@@ -2,13 +2,14 @@
 
 Kontwolè santral NetAccess la: dashboard, API ak baz done Postgres. Konsepsyon an nan [docs/controller-konsepsyon.md](../docs/controller-konsepsyon.md).
 
-**Kote nou ye:** Etap 4.
+**Kote nou ye:** Etap 5.
 - Migrasyon Postgres yo, `/healthz`, login API ak `audit_log` (Etap 0).
 - TLS: sètifika pa l ak anprent li (mòd lokal), oswa Let's Encrypt (mòd cloud).
 - Sit ak gateway, adopsyon, WebSocket gateway yo (online/offline, heartbeat), anile (Etap 1).
 - Plan, pakèt tikè, anile tikè, ak `tickets.sync` bay gateway yo (Etap 2).
 - Rapò sesyon (`session.report` atravè outbox gateway la, `usage.report` chak minit), done pa è nan `usage`, fizyon tikè ki itilize sou plizyè gateway, retansyon 90 jou (Etap 3). `activated_at` yon tikè soti nan lè login nan dapre kontwolè a: lè gateway la korije ak `clock_skew_ms` li.
 - Mòd itilizasyon: `seconds_used` tikè yo se sòm tan konekte sou tout gateway sit la (Etap 4). Kanpe, Kontinye ak kanpe otomatik fèt sou gateway la.
+- Config sit la (`config.push`): walled garden, `block_tethering` ak plan yo. Gateway yo aplike l san koupe sesyon yo, epi yo reponn `config.ack`; API a montre yon refi (Etap 5).
 
 ## Devlopman (sou Mac la)
 
@@ -80,8 +81,9 @@ Tout wout yo eksepte `/healthz`, `/v1/login` ak `/v1/adopt` bezwen cookie login 
 | `POST /v1/login`, `GET /v1/me` | tout | Login (5 echèk pa minit pa IP) |
 | `POST /v1/logout` | tout | Efase sesyon an ak cookie a (204) |
 | `POST /v1/sites` | owner, admin | Kreye yon sit: `{"name": "..."}` |
+| `PATCH /v1/sites/{id}` | owner, admin | Chanje `{"name", "walled_garden", "block_tethering"}`. Gateway sit la ki konekte resevwa nouvo config la touswit (`config.push`). |
 | `POST /v1/sites/{id}/gateways` | owner, admin | Ajoute yon gateway. Repons lan gen `adoption_code` (valid 24 è, yon sèl fwa), `pin` ak `adopt_command`. |
-| `GET /v1/gateways/{id}` | tout | Eta gateway la: `status`, `online`, `last_seen_at`, `clock_skew_ms`, `last_heartbeat`… |
+| `GET /v1/gateways/{id}` | tout | Eta gateway la: `status`, `online`, `last_seen_at`, `clock_skew_ms`, `last_heartbeat`, `config_rev`, `site_config_rev`, `config_error`… |
 | `POST /v1/gateways/{id}/revoke` | owner, admin | Anile gateway la. Si l konekte, koneksyon an fèmen ak kòd 4001; sinon, li resevwa 4001 lè l rekonekte. |
 | `POST /v1/plans` | owner, admin | Kreye yon plan: `{"name", "minutes", "time_mode", "idle_pause_minutes", "idle_threshold_kb_per_min", "data_mb", "down_kbps", "up_kbps", "price_htg"}`. Pa defo: `continuous`, 5, 20, e 0 pou rès yo (san limit, gratis). |
 | `GET /v1/plans` | tout | Plan ki pa achive yo |

@@ -99,7 +99,8 @@ pass "(d) DNS answers again once the burst is over"
 # on the client, so the main address can log in below; the end of the test
 # checks that the block lifts after a minute.
 client ip addr add 10.10.0.50/24 dev eth0
-try_login() { client curl -s --interface 10.10.0.50 -d "code=$1" http://10.10.0.1/login; }
+# The portal refuses a POST whose Origin is not its own (curl sends none).
+try_login() { client curl -s --interface 10.10.0.50 -H 'Origin: http://10.10.0.1' -d "code=$1" http://10.10.0.1/login; }
 code2=$(netaccess-gateway tickets create -minutes 5)
 for i in {1..5}; do
   try_login WRONG234 | grep -q "pa bon" || fail "(2) wrong code $i was not refused normally"
@@ -111,12 +112,16 @@ pass "(2) the 6th wrong code within a minute is blocked, and so is a good code"
 
 # Login
 code=$(netaccess-gateway tickets create -minutes 1 -down 1000 -up 500)
-client curl -s -d "code=WRONG234" http://10.10.0.1/login | grep -q "pa bon" || fail "wrong code accepted"
+client curl -s -H 'Origin: http://10.10.0.1' -d "code=WRONG234" http://10.10.0.1/login | grep -q "pa bon" || fail "wrong code accepted"
+got=$(client curl -s -o /dev/null -w '%{http_code}' -H 'Origin: http://evil.example' -d "code=${code,,}" http://10.10.0.1/login)
+[[ $got == 403 ]] || fail "a login from another site's page returned $got, want 403"
 got=$(client curl -s -o /dev/null -w '%{http_code}' -d "code=${code,,}" http://10.10.0.1/login)
+[[ $got == 403 ]] || fail "a login without Origin or Referer returned $got, want 403"
+got=$(client curl -s -o /dev/null -w '%{http_code}' -e http://10.10.0.1/ -d "code=${code,,}" http://10.10.0.1/login)
 [[ $got == 303 ]] || fail "login returned $got"
 login_at=$(date +%s)
 client curl -s http://10.10.0.1/ | grep -q "Ou konekte" || fail "status page does not show the session"
-pass "login with ticket $code (typed in lower case)"
+pass "login with ticket $code (typed in lower case), from the portal's page; from another site's page, or without Origin or Referer: 403"
 
 real=$(client dig +short example.com A | grep -E '^[0-9.]+$' | head -1 || true)
 [[ -n $real && $real != 10.10.0.1 ]] || fail "(e) example.com after login: '$real'"
@@ -163,13 +168,13 @@ wait_for=$(( login_at + 75 - $(date +%s) ))
 (( wait_for > 0 )) && sleep "$wait_for"
 got=$(probe http://connectivitycheck.gstatic.com/generate_204)
 [[ $got == "302 http://10.10.0.1/" ]] || fail "Android check after expiry: '$got'"
-client curl -s -d "code=$code" http://10.10.0.1/login | grep -q "ekspire" || fail "expired ticket accepted"
+client curl -s -H 'Origin: http://10.10.0.1' -d "code=$code" http://10.10.0.1/login | grep -q "ekspire" || fail "expired ticket accepted"
 pass "access ends when the ticket expires"
 
 # (2) A minute after the block, the good code works.
 wait_for=$(( blocked_at + 61 - $(date +%s) ))
 (( wait_for > 0 )) && sleep "$wait_for"
-got=$(client curl -s -o /dev/null -w '%{http_code}' --interface 10.10.0.50 -d "code=$code2" http://10.10.0.1/login)
+got=$(client curl -s -o /dev/null -w '%{http_code}' --interface 10.10.0.50 -H 'Origin: http://10.10.0.1' -d "code=$code2" http://10.10.0.1/login)
 [[ $got == 303 ]] || fail "(2) good code a minute after the block returned $got"
 pass "(2) a minute after the block, the good code logs in"
 

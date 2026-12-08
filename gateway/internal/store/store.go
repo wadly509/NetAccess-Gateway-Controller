@@ -86,6 +86,12 @@ var migrations = []string{
 	UPDATE sessions SET uid = lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' ||
 		substr(hex(randomblob(2)), 2) || '-' || substr('89ab', 1 + abs(random()) % 4, 1) ||
 		substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)));`,
+	// 3: the last config.push applied (section 4.9).
+	`CREATE TABLE config (
+		id   INTEGER PRIMARY KEY CHECK (id = 1),
+		rev  INTEGER NOT NULL,
+		data TEXT NOT NULL -- JSON
+	);`,
 }
 
 // Ticket is a prepaid access code. Its time starts at the first login.
@@ -590,8 +596,9 @@ func (s *Store) Adopt(id Identity) (int, error) {
 	if err := tx.QueryRow(`SELECT count(*) FROM tickets`).Scan(&n); err != nil {
 		return 0, err
 	}
-	// The outbox holds reports of the previous identity's sessions.
-	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM tickets`, `DELETE FROM outbox`} {
+	// The outbox holds reports of the previous identity's sessions, and the
+	// config came from its controller.
+	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM tickets`, `DELETE FROM outbox`, `DELETE FROM config`} {
 		if _, err := tx.Exec(q); err != nil {
 			return 0, err
 		}
@@ -628,4 +635,39 @@ func (s *Store) Revoked() (bool, error) {
 		return false, nil
 	}
 	return revoked, err
+}
+
+// SaveConfig keeps a config the gateway applied, and its rev for hello.
+func (s *Store) SaveConfig(c protocol.ConfigPush) error {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO config (id, rev, data) VALUES (1, ?, ?)`, c.Rev, data); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE controller SET config_rev = ?`, c.Rev); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Config returns the last config the gateway applied, or ErrNotFound if its
+// controller never sent one.
+func (s *Store) Config() (protocol.ConfigPush, error) {
+	var data []byte
+	err := s.db.QueryRow(`SELECT data FROM config`).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return protocol.ConfigPush{}, ErrNotFound
+	}
+	if err != nil {
+		return protocol.ConfigPush{}, err
+	}
+	var c protocol.ConfigPush
+	return c, json.Unmarshal(data, &c)
 }

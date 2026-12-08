@@ -141,14 +141,7 @@ table inet netaccess {
 	}
 
 	chain from_client {
-{{- if .BlockTethering}}
-		# A device sends with TTL 64 or 128, which is 63 or 127 here after forwarding.
-		# Anything lower went through another router first, such as a phone hotspot.
-		ip ttl != { 63, 127 } drop
-{{- end}}
-		update @usage_up { ip saddr }
-		meta priority set ip saddr map @client_class
-		accept
+{{- template "from_client" .}}
 	}
 
 	chain to_client {
@@ -162,17 +155,57 @@ table inet netaccess {
 		oifname "{{.WAN}}" masquerade
 	}
 }
+{{define "from_client"}}
+{{- if .BlockTethering}}
+		# A device sends with TTL 64 or 128, which is 63 or 127 here after forwarding.
+		# Anything lower went through another router first, such as a phone hotspot.
+		ip ttl != { 63, 127 } drop
+{{- end}}
+		update @usage_up { ip saddr }
+		meta priority set ip saddr map @client_class
+		accept
+{{- end}}`))
+
+// tethering replaces the rules of the from_client chain, and nothing else, in
+// one transaction: the sets of allowed clients and their counters stay.
+var tethering = template.Must(ruleset.New("tethering").Parse(`flush chain inet netaccess from_client
+table inet netaccess {
+	chain from_client {
+{{- template "from_client" .}}
+	}
+}
 `))
 
-func (f *Firewall) renderRuleset() string {
+func (f *Firewall) render(t *template.Template) string {
 	var b strings.Builder
-	ruleset.Execute(&b, struct {
+	t.Execute(&b, struct {
 		LAN, WAN       string
 		CaptiveDNS     int
 		BlockTethering bool
 		WANSSH         bool
 	}{f.lan, f.wan, config.CaptiveDNSPort, f.blockTethering, f.wanSSH})
 	return b.String()
+}
+
+func (f *Firewall) renderRuleset() string { return f.render(ruleset) }
+
+// SetBlockTethering turns the block of shared connections on or off without
+// touching the clients allowed: their sessions and connections go on.
+func (f *Firewall) SetBlockTethering(block bool) error {
+	g := *f
+	g.blockTethering = block
+	if err := runInput(g.render(tethering), "nft", "-f", "-"); err != nil {
+		return err
+	}
+	f.blockTethering = block
+	return nil
+}
+
+// FlushWalledGarden forgets the addresses of the walled garden, so that a
+// domain taken out of it stops working at once. Those of the domains still
+// in it come back when a client resolves them again.
+func (f *Firewall) FlushWalledGarden() error {
+	return run("nft", "flush", "set", "inet", "netaccess", "walled_garden")
 }
 
 // Setup enables forwarding, configures the LAN address and loads a fresh

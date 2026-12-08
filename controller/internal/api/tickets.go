@@ -82,6 +82,7 @@ func (s *Server) createPlan(w http.ResponseWriter, r *http.Request, user store.U
 		s.internalError(w, "create plan", err)
 		return
 	}
+	s.hub.PlansChanged()
 	writeJSON(w, http.StatusCreated, p)
 }
 
@@ -125,6 +126,7 @@ func (s *Server) updatePlan(w http.ResponseWriter, r *http.Request, user store.U
 	case err != nil:
 		s.internalError(w, "update plan", err)
 	default:
+		s.hub.PlansChanged()
 		writeJSON(w, http.StatusOK, p)
 	}
 }

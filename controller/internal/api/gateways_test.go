@@ -4,11 +4,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"netaccess/controller/internal/store"
 )
 
 // call sends a request as the user logged in with cookie, or as nobody.
@@ -170,5 +174,68 @@ func TestRevokeGateway(t *testing.T) {
 	}
 	if w := call(s, "POST", "/v1/gateways/"+g.ID+"/revoke", "", owner); w.Code != http.StatusConflict {
 		t.Fatalf("revoking again: %d, want 409", w.Code)
+	}
+}
+
+// PATCH changes the fields it gives, and the site's gateways get the change.
+func TestUpdateSite(t *testing.T) {
+	s, st, h := newServerHub()
+	owner := loginCookie(t, s, "admin@example.com", "correct horse battery")
+	seller := loginCookie(t, s, "seller@example.com", "seller password")
+	path := "/v1/sites/" + siteID
+
+	w := call(s, "PATCH", path, `{"walled_garden": [" Pay.Example.com. ", "wikipedia.org", "pay.example.com"]}`, owner)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"walled_garden":["pay.example.com","wikipedia.org"]`) ||
+		!strings.Contains(w.Body.String(), `"config_rev":2`) || !strings.Contains(w.Body.String(), `"block_tethering":true`) {
+		t.Fatalf("patch walled_garden: %d %s", w.Code, w.Body)
+	}
+	if w := call(s, "PATCH", path, `{"block_tethering": false, "name": " Delmas 33 "}`, owner); w.Code != http.StatusOK {
+		t.Fatalf("patch block_tethering: %d %s", w.Code, w.Body)
+	}
+	want := store.Site{ID: siteID, Name: "Delmas 33", WalledGarden: []string{"pay.example.com", "wikipedia.org"}, ConfigRev: 3}
+	if !reflect.DeepEqual(st.site, want) || !slices.Equal(h.configs, []string{siteID, siteID}) ||
+		!slices.Equal(st.audit[len(st.audit)-2:], []string{"site.update", "site.update"}) {
+		t.Fatalf("site %+v, want %+v; hub told %v; audit %v", st.site, want, h.configs, st.audit)
+	}
+	for body, msg := range map[string]string{
+		`{"walled_garden": ["wikipedia.org", "exa mple.org"]}`: `walled_garden: invalid domain \"exa mple.org\"`,
+		`{"walled_garden": ["com"]}`:                           `walled_garden: invalid domain \"com\"`,
+		`{"walled_garden": "wikipedia.org"}`:                   "body:",
+		`{"name": "  "}`:                                       "name cannot be empty",
+		`{"config_rev": 9}`:                                    "unknown field",
+	} {
+		if w := call(s, "PATCH", path, body, owner); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), msg) {
+			t.Errorf("patch %s: %d %s, want 400 with %q", body, w.Code, w.Body, msg)
+		}
+	}
+	for p, cookie := range map[string]*http.Cookie{
+		path: seller,
+		"/v1/sites/0193a5c2-0000-7000-8000-0000000000ff": owner,
+		"/v1/sites/not-a-uuid":                           owner,
+	} {
+		if w := call(s, "PATCH", p, `{"block_tethering": true}`, cookie); w.Code != http.StatusForbidden && w.Code != http.StatusNotFound {
+			t.Errorf("patch %s: %d, want 403 or 404", p, w.Code)
+		}
+	}
+	if !reflect.DeepEqual(st.site, want) || len(h.configs) != 2 {
+		t.Fatalf("after refused patches: site %+v, hub told %v", st.site, h.configs)
+	}
+
+	// config.push carries the plans: their changes reach the gateways too.
+	p := createPlan(t, s, owner, `{"name": "1 è", "minutes": 60}`)
+	call(s, "PATCH", "/v1/plans/"+p.ID, `{"price_htg": 30}`, owner)
+	if h.plans != 2 {
+		t.Fatalf("hub told of %d plan changes, want 2", h.plans)
+	}
+}
+
+// The plans the dashboard creates or changes reach the gateways too.
+func TestDashboardPlansChanged(t *testing.T) {
+	s, _, h := newServerHub()
+	b := loggedIn(t, s, "admin@example.com", "correct horse battery")
+	id := createPlanForm(t, b, "1 è", "50")
+	w := b.post("/plans/"+id, url.Values{"name": {"1 jou"}, "time_mode": {"usage"}, "duration": {"1"}, "unit": {"d"}, "price_htg": {"200"}})
+	if w.Code != http.StatusSeeOther || h.plans != 2 {
+		t.Fatalf("update plan: %d; hub told of %d plan changes, want 2", w.Code, h.plans)
 	}
 }

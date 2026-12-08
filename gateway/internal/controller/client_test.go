@@ -56,8 +56,9 @@ func newClient(id store.Identity, clock time.Time) (*Client, chan struct{}) {
 	state := func() protocol.Heartbeat { return protocol.Heartbeat{UptimeS: 86400, ActiveSessions: 3} }
 	tickets := func(protocol.TicketsSync) error { return nil }
 	usage := func() ([]protocol.SessionUsage, error) { return nil, nil }
+	config := func(protocol.ConfigPush) error { return nil }
 	c := NewClient(id, "0.2.0", func() time.Time { return clock }, state, func() error { close(revoked); return nil }, tickets,
-		&fakeOutbox{}, usage)
+		config, &fakeOutbox{}, usage)
 	return c, revoked
 }
 
@@ -275,6 +276,72 @@ func TestTicketsSync(t *testing.T) {
 	case h := <-hellos:
 		if h.TicketsRev != 5031 {
 			t.Fatalf("hello after the sync has tickets_rev %d, want 5031", h.TicketsRev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reconnection")
+	}
+}
+
+// A config the gateway refuses gets ok false, and the connection goes on; the
+// rev of the one it applies is in the next hello.
+func TestConfigPush(t *testing.T) {
+	acks := make(chan protocol.ConfigAck, 2)
+	hellos := make(chan protocol.Hello, 2)
+	var n atomic.Int32
+	id, _ := fakeController(t, func(conn *websocket.Conn) {
+		msg, _ := receive(conn)
+		hellos <- msg.(protocol.Hello)
+		reply(conn, protocol.Welcome{GatewayID: "g1", HeartbeatS: 30})
+		if n.Add(1) > 1 {
+			receive(conn)
+			return
+		}
+		reply(conn, protocol.ConfigPush{Rev: 13, WalledGarden: []string{"exa mple.org"}})
+		reply(conn, protocol.ConfigPush{Rev: 14, WalledGarden: []string{"pay.example.com"}})
+		for got := 0; got < 2; {
+			msg, err := receive(conn)
+			if err != nil {
+				return
+			}
+			if ack, ok := msg.(protocol.ConfigAck); ok {
+				acks <- ack
+				got++
+			}
+		}
+		conn.Close(websocket.StatusGoingAway, "restarting")
+	})
+	c, _ := newClient(id, time.Now())
+	var applied []int64
+	c.config = func(p protocol.ConfigPush) error {
+		if err := protocol.CheckConfig(p); err != nil {
+			return err
+		}
+		applied = append(applied, p.Rev)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	for _, want := range []protocol.ConfigAck{
+		{Rev: 13, Error: `walled_garden: invalid domain "exa mple.org"`},
+		{Rev: 14, OK: true},
+	} {
+		select {
+		case ack := <-acks:
+			if ack != want {
+				t.Fatalf("config.ack %+v, want %+v", ack, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no config.ack of rev %d", want.Rev)
+		}
+	}
+	if h := <-hellos; h.ConfigRev != 12 {
+		t.Fatalf("first hello has config_rev %d, want 12", h.ConfigRev)
+	}
+	select {
+	case h := <-hellos:
+		if h.ConfigRev != 14 || !slices.Equal(applied, []int64{14}) {
+			t.Fatalf("hello after the configs has config_rev %d (applied %v), want 14", h.ConfigRev, applied)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no reconnection")

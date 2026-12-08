@@ -2,6 +2,7 @@
 package dnsmasq
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -76,4 +77,65 @@ func Run(ctx context.Context, path string) error {
 		return nil
 	}
 	return fmt.Errorf("dnsmasq exited: %v", err)
+}
+
+// Captive runs the captive resolver, and restarts it with a new walled
+// garden: dnsmasq reads its server and nftset lines only when it starts.
+// Logged-in clients use the main dnsmasq, so a restart does not touch them.
+type Captive struct {
+	cfg     config.Config
+	path    string
+	restart chan chan struct{}
+	stopped chan struct{}
+}
+
+// NewCaptive returns the captive resolver whose config file is at path.
+func NewCaptive(cfg *config.Config, path string) *Captive {
+	return &Captive{cfg: *cfg, path: path, restart: make(chan chan struct{}), stopped: make(chan struct{})}
+}
+
+// Run runs the captive resolver until ctx is done. An exit before, other
+// than a restart, is an error.
+func (c *Captive) Run(ctx context.Context) error {
+	defer close(c.stopped)
+	for {
+		runCtx, cancel := context.WithCancel(ctx)
+		errc := make(chan error, 1)
+		go func() { errc <- Run(runCtx, c.path) }()
+		select {
+		case err := <-errc:
+			cancel()
+			return err
+		case done := <-c.restart:
+			cancel()
+			<-errc
+			close(done)
+		}
+	}
+}
+
+// SetWalledGarden writes the config with the given walled garden, once
+// dnsmasq accepts it, and restarts the captive resolver with it. If dnsmasq
+// refuses it, the resolver keeps its config.
+func (c *Captive) SetWalledGarden(domains []string) error {
+	cfg := c.cfg
+	cfg.WalledGarden = domains
+	tmp := c.path + ".new"
+	if err := os.WriteFile(tmp, []byte(CaptiveConfig(&cfg)), 0o644); err != nil {
+		return err
+	}
+	if out, err := exec.Command("dnsmasq", "--test", "--conf-file="+tmp).CombinedOutput(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("dnsmasq --test: %w: %s", err, bytes.TrimSpace(out))
+	}
+	if err := os.Rename(tmp, c.path); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	select {
+	case c.restart <- done:
+		<-done
+	case <-c.stopped: // shutting down: the next start reads the new file
+	}
+	return nil
 }

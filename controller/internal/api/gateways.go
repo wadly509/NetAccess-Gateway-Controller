@@ -1,14 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +39,9 @@ type gatewayResponse struct {
 	LastHeartbeat     json.RawMessage `json:"last_heartbeat"`
 	TicketsRev        int64           `json:"tickets_rev"`      // last tickets.sync the gateway stored
 	SiteTicketsRev    int64           `json:"site_tickets_rev"` // last rev of the site's tickets
+	ConfigRev         int64           `json:"config_rev"`       // last config the gateway applied
+	SiteConfigRev     int64           `json:"site_config_rev"`  // rev of the site's config
+	ConfigError       *string         `json:"config_error"`     // why the gateway refused the site's config
 	AdoptionExpiresAt *time.Time      `json:"adoption_expires_at,omitempty"`
 	AdoptedAt         *time.Time      `json:"adopted_at"`
 	RevokedAt         *time.Time      `json:"revoked_at"`
@@ -47,6 +53,7 @@ func (s *Server) gatewayJSON(g store.Gateway) gatewayResponse {
 		Version: g.Version, Hostname: g.Hostname, WANMAC: g.WANMAC,
 		LastSeenAt: g.LastSeenAt, ClockSkewMS: g.ClockSkewMS, LastHeartbeat: g.LastHeartbeat,
 		TicketsRev: g.TicketsRev, SiteTicketsRev: g.SiteTicketsRev,
+		ConfigRev: g.ConfigRev, SiteConfigRev: g.SiteConfigRev, ConfigError: g.ConfigError,
 		AdoptionExpiresAt: g.AdoptionExpiresAt, AdoptedAt: g.AdoptedAt, RevokedAt: g.RevokedAt,
 	}
 }
@@ -74,6 +81,75 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request, user store.U
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"id": site.ID, "name": site.Name})
+}
+
+// updateSite changes the fields of a site the body gives: name,
+// walled_garden and block_tethering. Its gateways get the change in a
+// config.push.
+func (s *Server) updateSite(w http.ResponseWriter, r *http.Request, user store.User) {
+	id := r.PathValue("id")
+	if !uuidRE.MatchString(id) {
+		writeError(w, http.StatusNotFound, "no such site")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "body: "+err.Error())
+		return
+	}
+	site, err := s.store.UpdateSite(r.Context(), user, id, func(site *store.Site) error {
+		var req struct {
+			Name           *string   `json:"name"`
+			WalledGarden   *[]string `json:"walled_garden"`
+			BlockTethering *bool     `json:"block_tethering"`
+		}
+		if err := strictJSON(bytes.NewReader(body), &req); err != nil {
+			return err
+		}
+		if req.Name != nil {
+			if site.Name = strings.TrimSpace(*req.Name); site.Name == "" {
+				return badRequest("name cannot be empty")
+			}
+		}
+		if req.WalledGarden != nil {
+			domains, err := walledGarden(*req.WalledGarden)
+			if err != nil {
+				return err
+			}
+			site.WalledGarden = domains
+		}
+		if req.BlockTethering != nil {
+			site.BlockTethering = *req.BlockTethering
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no such site")
+	case writeBadRequest(w, err):
+	case err != nil:
+		s.internalError(w, "update site", err)
+	default:
+		s.hub.ConfigChanged(id)
+		log.Printf("api: site %s changed by %s (config rev %d)", id, user.Email, site.ConfigRev)
+		writeJSON(w, http.StatusOK, site)
+	}
+}
+
+// walledGarden checks the domains of a walled garden, as typed: in any case,
+// with a final dot or twice.
+func walledGarden(typed []string) ([]string, error) {
+	domains := []string{}
+	for _, d := range typed {
+		d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		if err := protocol.CheckDomain(d); err != nil {
+			return nil, badRequest("walled_garden: " + err.Error())
+		}
+		if !slices.Contains(domains, d) {
+			domains = append(domains, d)
+		}
+	}
+	return domains, nil
 }
 
 // addGateway adds a pending gateway to a site and returns its adoption code,

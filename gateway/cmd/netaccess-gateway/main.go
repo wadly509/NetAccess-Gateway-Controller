@@ -86,6 +86,17 @@ func runGateway(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The last config of the controller replaces the walled garden and
+	// block_tethering of the config file; the gateway keeps it offline.
+	current := protocol.ConfigPush{WalledGarden: cfg.WalledGarden, BlockTethering: cfg.BlockTethering}
+	switch stored, err := st.Config(); {
+	case err == nil:
+		current = stored
+		cfg.WalledGarden, cfg.BlockTethering = stored.WalledGarden, stored.BlockTethering
+		log.Printf("config rev %d of the controller: walled garden %v, block_tethering %v", stored.Rev, stored.WalledGarden, stored.BlockTethering)
+	case !errors.Is(err, store.ErrNotFound):
+		return err
+	}
 	fw := netfw.New(cfg)
 	if err := fw.Setup(); err != nil {
 		return err
@@ -113,15 +124,17 @@ func runGateway(args []string) error {
 		Handler:           portal.New(cfg.LANIP(), sessions, netfw.LookupMAC),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	captive := dnsmasq.NewCaptive(cfg, captiveConf)
 	errc := make(chan error, 3)
 	go func() { errc <- dnsmasq.Run(ctx, dnsmasqConf) }()
-	go func() { errc <- dnsmasq.Run(ctx, captiveConf) }()
+	go func() { errc <- captive.Run(ctx) }()
 	go func() { errc <- srv.ListenAndServe() }()
 	// Its last Tick saves the time counted, before the database closes.
 	ticked := make(chan struct{})
 	go func() { sessions.Run(ctx, 10*time.Second); close(ticked) }()
 	log.Printf("gateway running: LAN %s on %s, WAN on %s", cfg.LANAddress, cfg.LANInterface, cfg.WANInterface)
-	if err := connectController(ctx, cfg, st, sessions, now); err != nil {
+	applier := controller.NewApplier(st, captive, fw, current)
+	if err := connectController(ctx, cfg, st, sessions, now, applier.Apply); err != nil {
 		return err
 	}
 
@@ -140,7 +153,8 @@ func runGateway(args []string) error {
 
 // connectController starts the link to the controller the gateway adopted,
 // if any.
-func connectController(ctx context.Context, cfg *config.Config, st *store.Store, sessions *session.Manager, now func() time.Time) error {
+func connectController(ctx context.Context, cfg *config.Config, st *store.Store, sessions *session.Manager, now func() time.Time,
+	applyConfig func(protocol.ConfigPush) error) error {
 	id, err := st.Identity()
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -175,7 +189,7 @@ func connectController(ctx context.Context, cfg *config.Config, st *store.Store,
 		}
 		return totals, err
 	}
-	go controller.NewClient(id, version, now, state, revoked, tickets, st, usage).Run(ctx)
+	go controller.NewClient(id, version, now, state, revoked, tickets, applyConfig, st, usage).Run(ctx)
 	return nil
 }
 

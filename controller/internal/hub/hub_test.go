@@ -36,7 +36,22 @@ type fakeStore struct {
 	events    []protocol.SessionReport // applied
 	usage     []protocol.UsageReport
 	// shared makes usage reports give the site's tickets a new rev.
-	shared bool
+	shared     bool
+	config     protocol.ConfigPush // of the site
+	configAcks []protocol.ConfigAck
+}
+
+func (f *fakeStore) SiteConfig(_ context.Context, site string) (protocol.ConfigPush, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.config, nil
+}
+
+func (f *fakeStore) GatewayConfigAck(_ context.Context, _ string, ack protocol.ConfigAck) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.configAcks = append(f.configAcks, ack)
+	return nil
 }
 
 func (f *fakeStore) ApplySessionReport(_ context.Context, _ string, r protocol.SessionReport, _ time.Time) (store.Applied, error) {
@@ -241,6 +256,68 @@ func TestSession(t *testing.T) {
 	}
 	if st.skewMS != -2000 {
 		t.Fatalf("clock skew %d ms after the heartbeat, want -2000", st.skewMS)
+	}
+}
+
+// A gateway whose config_rev is not the site's gets a config.push after
+// welcome, and another whenever the site's config changes; the hub records
+// its acks.
+func TestConfigPush(t *testing.T) {
+	h, st, srv := newHub(t, time.Now())
+	st.config = protocol.ConfigPush{Rev: 13, SiteName: "WiFi Delmas 33", WalledGarden: []string{"wikipedia.org"}, BlockTethering: true}
+	conn, _, err := dial(t, srv, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	write(t, conn, protocol.Hello{Protocol: protocol.Version, Time: time.Now(), ConfigRev: 12})
+	receive(t, conn) // welcome
+	wantConfig := func(rev int64) {
+		t.Helper()
+		msg, err := receive(t, conn)
+		if c, ok := msg.(protocol.ConfigPush); err != nil || !ok || c.Rev != rev || c.SiteName != "WiFi Delmas 33" {
+			t.Fatalf("got %#v, %v, want config.push of rev %d", msg, err, rev)
+		}
+	}
+	// heartbeat returns once the hub handled the messages before it.
+	heartbeat := func() {
+		t.Helper()
+		write(t, conn, protocol.Heartbeat{Time: time.Now()})
+		if msg, err := receive(t, conn); err != nil || msg.Type() != protocol.TypeHeartbeatAck {
+			t.Fatalf("got %#v, %v, want heartbeat.ack", msg, err)
+		}
+	}
+	wantConfig(13)
+	write(t, conn, protocol.ConfigAck{Rev: 13, Error: `walled_garden: invalid domain "exa mple.org"`})
+	heartbeat()
+
+	st.mu.Lock()
+	st.config.Rev = 14
+	st.mu.Unlock()
+	h.ConfigChanged(siteID)
+	wantConfig(14)
+	write(t, conn, protocol.ConfigAck{Rev: 14, OK: true})
+	// The plans changed, but not this site's config_rev: nothing to send.
+	h.PlansChanged()
+	heartbeat()
+	st.mu.Lock()
+	acks := slices.Clone(st.configAcks)
+	st.mu.Unlock()
+	if !slices.Equal(acks, []protocol.ConfigAck{{Rev: 13, Error: `walled_garden: invalid domain "exa mple.org"`}, {Rev: 14, OK: true}}) {
+		t.Fatalf("acks stored %+v", acks)
+	}
+
+	// A gateway that has the site's config gets none.
+	conn2, _, err := dial(t, srv, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.CloseNow()
+	write(t, conn2, protocol.Hello{Protocol: protocol.Version, Time: time.Now(), ConfigRev: 14})
+	receive(t, conn2) // welcome
+	write(t, conn2, protocol.Heartbeat{Time: time.Now()})
+	if msg, err := receive(t, conn2); err != nil || msg.Type() != protocol.TypeHeartbeatAck {
+		t.Fatalf("got %#v, %v, want heartbeat.ack and no config.push", msg, err)
 	}
 }
 

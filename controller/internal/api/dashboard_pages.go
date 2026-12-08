@@ -402,6 +402,7 @@ func (s *Server) createPlanPage(w http.ResponseWriter, r *http.Request, p *page)
 		s.pageFail(w, r, p, "create plan", err)
 		return
 	}
+	s.hub.PlansChanged()
 	http.Redirect(w, r, "/plans", http.StatusSeeOther)
 }
 
@@ -450,6 +451,7 @@ func (s *Server) updatePlanPage(w http.ResponseWriter, r *http.Request, p *page)
 	case err != nil:
 		s.pageFail(w, r, p, "update plan", err)
 	default:
+		s.hub.PlansChanged()
 		http.Redirect(w, r, "/plans", http.StatusSeeOther)
 	}
 }

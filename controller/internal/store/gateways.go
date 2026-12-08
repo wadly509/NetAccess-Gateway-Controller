@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"netaccess/protocol"
 )
 
 // ErrRevoked is returned when revoking a gateway that already is.
@@ -14,8 +16,11 @@ var ErrRevoked = errors.New("gateway already revoked")
 
 // Site is a place with one or more gateways.
 type Site struct {
-	ID   string
-	Name string
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	WalledGarden   []string `json:"walled_garden"` // domains clients reach before logging in
+	BlockTethering bool     `json:"block_tethering"`
+	ConfigRev      int64    `json:"config_rev"` // goes up with every change config.push carries
 }
 
 // Gateway is a gateway as the dashboard shows it.
@@ -31,8 +36,11 @@ type Gateway struct {
 	LastSeenAt        *time.Time
 	ClockSkewMS       *int64
 	LastHeartbeat     json.RawMessage
-	TicketsRev        int64 // last tickets.sync the gateway stored
-	SiteTicketsRev    int64 // last rev of the site's tickets
+	TicketsRev        int64   // last tickets.sync the gateway stored
+	SiteTicketsRev    int64   // last rev of the site's tickets
+	ConfigRev         int64   // last config the gateway applied
+	SiteConfigRev     int64   // rev of the site's config
+	ConfigError       *string // why the gateway refused the site's config, until it applies one
 	AdoptedAt         *time.Time
 	RevokedAt         *time.Time
 }
@@ -53,6 +61,100 @@ func (s *Store) CreateSite(ctx context.Context, user User, name string) (Site, e
 		return Site{}, err
 	}
 	return site, tx.Commit(ctx)
+}
+
+const siteColumns = `id::text, name, walled_garden, block_tethering, config_rev`
+
+func scanSite(row pgx.Row) (Site, error) {
+	var site Site
+	err := row.Scan(&site.ID, &site.Name, &site.WalledGarden, &site.BlockTethering, &site.ConfigRev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Site{}, ErrNotFound
+	}
+	return site, err
+}
+
+// UpdateSite changes a site of the user's organization with change, whose
+// error it returns. Its config_rev goes up, so that its gateways get the
+// change in a config.push.
+func (s *Store) UpdateSite(ctx context.Context, user User, id string, change func(*Site) error) (Site, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Site{}, err
+	}
+	defer tx.Rollback(ctx)
+	site, err := scanSite(tx.QueryRow(ctx, `SELECT `+siteColumns+` FROM sites
+		WHERE id = $1::uuid AND organization_id = $2::uuid FOR UPDATE`, id, user.OrganizationID))
+	if err != nil {
+		return Site{}, err
+	}
+	if err := change(&site); err != nil {
+		return Site{}, err
+	}
+	if site.WalledGarden == nil {
+		site.WalledGarden = []string{} // NOT NULL
+	}
+	site, err = scanSite(tx.QueryRow(ctx, `UPDATE sites SET name = $2, walled_garden = $3, block_tethering = $4,
+			config_rev = config_rev + 1
+		WHERE id = $1::uuid RETURNING `+siteColumns, id, site.Name, site.WalledGarden, site.BlockTethering))
+	if err != nil {
+		return Site{}, err
+	}
+	if err := audit(ctx, tx, user, "site.update", "site:"+id, site); err != nil {
+		return Site{}, err
+	}
+	return site, tx.Commit(ctx)
+}
+
+// SiteConfig returns the config.push of a site: its settings, and the plans
+// of its organization on sale (section 3.3). One snapshot gives both, so the
+// plans are those of its rev.
+func (s *Store) SiteConfig(ctx context.Context, siteID string) (protocol.ConfigPush, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return protocol.ConfigPush{}, err
+	}
+	defer tx.Rollback(ctx)
+	var c protocol.ConfigPush
+	var orgID string
+	err = tx.QueryRow(ctx, `SELECT config_rev, name, walled_garden, block_tethering, organization_id::text
+		FROM sites WHERE id = $1::uuid`, siteID).Scan(&c.Rev, &c.SiteName, &c.WalledGarden, &c.BlockTethering, &orgID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return protocol.ConfigPush{}, ErrNotFound
+	}
+	if err != nil {
+		return protocol.ConfigPush{}, err
+	}
+	rows, err := tx.Query(ctx, `SELECT `+planColumns+` FROM plans
+		WHERE organization_id = $1::uuid AND archived_at IS NULL ORDER BY created_at, id`, orgID)
+	if err != nil {
+		return protocol.ConfigPush{}, err
+	}
+	plans, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Plan, error) { return scanPlan(row) })
+	if err != nil {
+		return protocol.ConfigPush{}, err
+	}
+	if c.WalledGarden == nil {
+		c.WalledGarden = []string{}
+	}
+	c.Plans = make([]protocol.Plan, 0, len(plans))
+	for _, p := range plans {
+		c.Plans = append(c.Plans, protocol.Plan{ID: p.ID, Name: p.Name, TimeMode: p.TimeMode, Minutes: p.Minutes,
+			IdlePauseMinutes: p.IdlePauseMinutes, IdleThresholdKBPerMin: p.IdleThresholdKBPerMin,
+			DataMB: p.DataMB, DownKbps: p.DownKbps, UpKbps: p.UpKbps, PriceHTG: p.PriceHTG})
+	}
+	return c, nil
+}
+
+// GatewayConfigAck records a gateway's config.ack: the rev of the config it
+// applied, or why it refused one, which the API shows until it applies one.
+func (s *Store) GatewayConfigAck(ctx context.Context, id string, ack protocol.ConfigAck) error {
+	if ack.OK {
+		_, err := s.pool.Exec(ctx, `UPDATE gateways SET config_rev = $2, config_error = NULL WHERE id = $1::uuid`, id, ack.Rev)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE gateways SET config_error = $2 WHERE id = $1::uuid`, id, ack.Error)
+	return err
 }
 
 // AddGateway adds a pending gateway to a site of the user's organization. It
@@ -202,13 +304,15 @@ func (s *Store) GatewayHeartbeat(ctx context.Context, id string, data []byte, cl
 const gatewayColumns = `g.id::text, g.site_id::text, g.name, g.status, g.adoption_expires_at,
 	coalesce(g.version, ''), coalesce(g.hostname, ''), coalesce(g.wan_mac::text, ''),
 	g.last_seen_at, g.clock_skew_ms, g.last_heartbeat, g.tickets_rev,
-	(SELECT tickets_rev FROM sites WHERE id = g.site_id), g.adopted_at, g.revoked_at`
+	(SELECT tickets_rev FROM sites WHERE id = g.site_id), g.config_rev,
+	(SELECT config_rev FROM sites WHERE id = g.site_id), g.config_error, g.adopted_at, g.revoked_at`
 
 func scanGateway(row pgx.Row) (Gateway, error) {
 	var g Gateway
 	err := row.Scan(&g.ID, &g.SiteID, &g.Name, &g.Status, &g.AdoptionExpiresAt,
 		&g.Version, &g.Hostname, &g.WANMAC,
-		&g.LastSeenAt, &g.ClockSkewMS, &g.LastHeartbeat, &g.TicketsRev, &g.SiteTicketsRev, &g.AdoptedAt, &g.RevokedAt)
+		&g.LastSeenAt, &g.ClockSkewMS, &g.LastHeartbeat, &g.TicketsRev, &g.SiteTicketsRev,
+		&g.ConfigRev, &g.SiteConfigRev, &g.ConfigError, &g.AdoptedAt, &g.RevokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Gateway{}, ErrNotFound
 	}

@@ -1,6 +1,6 @@
 # NetAccess Controller: dokiman konsepsyon
 
-> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 a 4 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3). Etap 2 revize: gateway la efase yon tikè fini sèlman si `valid_until` li pase tou (4.8). Etap 3 revize: kontwolè a korije `activated_at` ak lè gateway la (4.5).
+> **Estati:** vèsyon 2, valide (2026-12-05). Etap 0 a 5 fèt (seksyon 7). Etap 1 revize: yon `401` pa anile gateway la ankò (2.3). Etap 2 revize: gateway la efase yon tikè fini sèlman si `valid_until` li pase tou (4.8). Etap 3 revize: kontwolè a korije `activated_at` ak lè gateway la (4.5). Etap 4 revize: portal la refize yon `POST` ki soti nan yon lòt sit (4.6).
 > **Baz:** Gateway MVP a (`gateway/`, commit `59c0e7f`).
 
 **Sa ki chanje nan vèsyon 2:**
@@ -263,7 +263,7 @@ G = gateway, K = kontwolè.
 | `welcome` | K → G | Repons pou `hello` | — |
 | `heartbeat` | G → K | Chak 30 s | `heartbeat.ack` |
 | `heartbeat.ack` | K → G | Repons pou `heartbeat` | — |
-| `config.push` | K → G | Apre `welcome` si config gateway la an reta, epi chak fwa config sit la oswa plan yo chanje | `config.ack` |
+| `config.push` | K → G | Apre `welcome` si `config_rev` gateway la pa pa sit la, epi chak fwa config sit la oswa plan yo chanje | `config.ack` |
 | `config.ack` | G → K | Apre gateway la aplike config la (oswa refize l) | — |
 | `tickets.sync` | K → G | Apre `welcome` si tikè gateway la an reta, epi chak fwa tikè sit la chanje | `tickets.ack` |
 | `tickets.ack` | G → K | Apre gateway la sere tikè yo | — |
@@ -355,13 +355,17 @@ Kontwolè a sere dènye `heartbeat` la pou dashboard la. Li pa kenbe istwa heart
 - Se yon **eta konplè**, pa yon diferans: gateway la ranplase tout config kontwolè a te voye anvan.
 - `plans` la pou portal la ka montre plan ak pri yo (pita). Sou gateway la, limit yon tikè pa soti nan plan an: chak tikè pote pwòp limit li ak pwòp mòd tan li (`tickets.sync`).
 - `time_mode`: `continuous` (kontini) oswa `usage` (itilizasyon), gade 4.6.
+- Kontwolè a voye l apre `welcome` si `config_rev` nan `hello` a pa menm ak pa sit la, menm si gateway la an avans (apre yo retabli yon backup): se yon eta konplè.
 - Gateway la:
-  1. valide config la;
-  2. sere l nan SQLite;
-  3. aplike l: li rejenere konfig dnsmasq captive la epi l rechaje nftables **san koupe sesyon aktif yo**;
+  1. valide config la (menm règ domèn ak API a, nan pake `protocol` la);
+  2. aplike sèlman sa ki chanje, **san koupe sesyon aktif yo**:
+     - `walled_garden`: li ekri konfig dnsmasq captive la, `dnsmasq --test` verifye l, epi gateway la rekòmanse sèlman rezolvè captive la. Kliyan ki konekte yo itilize lòt dnsmasq la. Si yon domèn soti nan lis la, gateway la vide set nftables `walled_garden` la, pou domèn nan sispann mache touswit;
+     - `block_tethering`: li ranplase règ chèn `from_client` la sèlman, nan yon tranzaksyon nftables. Set kliyan otorize yo ak kontè yo pa chanje;
+  3. sere l nan SQLite (tab `config` ak `controller.config_rev`);
   4. reponn `config.ack`.
 
-  Si yon etap echwe, gateway la kenbe ansyen config la epi l reponn `ok: false`.
+  Si yon etap echwe, gateway la remete ansyen config la (sèlman etap ki te reyisi yo), li pa sere nouvo a, epi l reponn `ok: false` ak rezon an. Koneksyon an kontinye.
+- `walled_garden` ak `block_tethering` kontwolè a ranplase sa ki nan fichye config gateway la (`gateway.json`). Gateway la kenbe dènye config li resevwa a, e li aplike l lè l rekòmanse, menm san kontwolè. Yon nouvo adopsyon efase l.
 
 #### `config.ack` (G → K)
 
@@ -637,6 +641,7 @@ Mòd kontini an se sa gateway la fè jodi a.
 - Paj la montre yon bouton **Kontinye** ki rekonekte ak kòd sa a, san kliyan an pa bezwen tape l ankò. Fòm kòd la rete anba l.
   - Bouton an voye `POST /continue`, e gateway la li kòd la nan cookie a (non an: `code`). Sa konte kòm yon tantativ login, menm jan ak fòm nan.
   - `GET /` montre menm paj la (tan ki rete ak **Kontinye**) toutotan cookie a la e tikè a ka louvri yon sesyon.
+- **Pwoteksyon kont lòt sit (Etap 4 revize).** Portal la refize (`403`) yon `POST` sou `/login`, `/continue` oswa `/pause` si header `Origin` li (oswa `Referer` li, si pa gen `Origin`) pa `http://<lan_ip>`. Konsa yon paj yon lòt sit pa ka konekte, kanpe oswa rekonekte yon kliyan. Navigatè yo voye `Origin` sou yon fòm `POST`; yon demann san okenn nan de header yo refize tou.
 - **Limit 1:** portal la an HTTP, kidonk cookie a pase an klè sou WiFi a. Sa pa chanje anyen parapò ak jodi a, paske kòd la deja pase an klè nan fòm login nan.
 - **Limit 2:** sou kèk telefòn, mini-navigatè portal la efase cookie yo lè l fèmen. Lè sa a, fòm kòd la sèvi kòm rezèv.
 
@@ -654,7 +659,7 @@ Mòd kontini an se sa gateway la fè jodi a.
 - Se sèlman mòd itilizasyon an ki kanpe otomatikman.
 - **Done yo deja la depi Etap 2:**
   - migrasyon `0003` ajoute `plans.idle_threshold_kb_per_min` (`integer NOT NULL DEFAULT 20`) epi l kopye l sou `tickets`;
-  - chan `idle_threshold_kb_per_min` la nan tikè `tickets.sync` yo, e gateway la sere l. Li pral nan plan `config.push` yo nan Etap 5;
+  - chan `idle_threshold_kb_per_min` la nan tikè `tickets.sync` yo, e gateway la sere l. Li nan plan `config.push` yo tou depi Etap 5;
   - se Etap 4 ki itilize l pou kanpe otomatik la.
 
 #### Plizyè gateway
@@ -1115,10 +1120,15 @@ rezo Docker "netaccess-e2e"
    - ak ~100 KB pa minit, li toujou aktif apre 90 s.
 10. **`valid_until` (4.7):** yon sesyon ki te kòmanse anvan `valid_until` kontinye apre dat la. Apre **Kanpe**, paj la di "Tikè sa a pa valid ankò." san bouton **Kontinye**, e yon nouvo login jwenn menm mesaj la.
 
-### Etap 5: Config (`config.push`)
+### Etap 5: Config (`config.push`) (fèt)
 
-- **Gateway:** config kontwolè a nan SQLite. Li aplike walled garden ak `block_tethering` san koupe sesyon yo.
+- **Gateway:** config kontwolè a nan SQLite. Li aplike walled garden ak `block_tethering` san koupe sesyon yo (3.3).
 - **Kontwolè:** modifye sit la ak plan yo.
+  - `PATCH /v1/sites/{id}` chanje `name`, `walled_garden` ak `block_tethering` (owner, admin), ekri `site.update` nan `audit_log`, epi l ogmante `config_rev` sit la. Domèn yo ka tape an majiskil oswa ak yon pwen alafen; API a refize yon domèn ki pa valid oswa yon sèl etikèt (`com`).
+  - Kreye oswa chanje yon plan ogmante `config_rev` tout sit òganizasyon an (5).
+  - `GET /v1/gateways/{id}` montre `config_rev` (dènye config gateway la aplike), `site_config_rev` ak `config_error` (rezon dènye refi a, jiskaske gateway la aplike yon config). Migrasyon `0004` ajoute `gateways.config_error`.
+- **E2E:** pou tès 3, domèn ki pa valid la antre dirèkteman nan Postgres, paske API a refize l. Tès 2 telechaje 1 MB pandan walled garden la ak `block_tethering` chanje. Yon ping ak TTL 63 (tankou yon aparèy dèyè yon hotspot) verifye `block_tethering`.
+  - "Yon kliyan ki poko konekte" se yon adrès anplis sou kliyan e2e a. Demann DNS li dwe soti nan adrès sa a tou (`dig -b`): `curl --interface` pa chanje adrès rezolvè sistèm nan, e adrès prensipal kliyan an konekte, kidonk se dnsmasq nòmal la ki ta reponn, pa rezolvè captive la.
 
 **Tès e2e:**
 1. Apre API a ajoute yon domèn nan walled garden nan, yon kliyan ki poko konekte rive sou domèn nan nan mwens pase 15 s, e kontwolè a resevwa `config.ack ok`.

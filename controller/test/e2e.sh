@@ -152,6 +152,7 @@ pass "after a restart the pin is the same ($pin), and the session still works"
 # ---- Stage 2: tickets (and a 401, which does not revoke)
 # ---- Stage 3: session reports, outbox, retention
 # ---- Stage 4: usage mode (Pause, Continue, automatic pause)
+# ---- Stage 5: config (config.push)
 
 gw() { docker exec "$gw" "$@"; }
 client() { docker exec "$gw" ip netns exec client "$@"; }
@@ -228,9 +229,35 @@ client2() { docker exec "$gw" ip netns exec client2 "$@"; }
 portal() {
   local device=$1
   shift
-  if [[ $device == 1 ]]; then client curl -s --interface "$client_ip" "$@"; else client2 curl -s "$@"; fi
+  if [[ $device == 1 ]]; then client curl -s --interface "$client_ip" -H 'Origin: http://10.10.0.1' "$@"; else client2 curl -s -H 'Origin: http://10.10.0.1' "$@"; fi
 }
 portal_login() { portal "$1" -o /dev/null -w '%{http_code}' -d "code=$2" http://10.10.0.1/login; }
+# config_applied REV: the gateway applied its site's config of rev REV, the
+# controller has its config.ack ok, and the gateway's database has it.
+config_applied() {
+  api GET "/v1/gateways/$g3"
+  [[ $(field ".config_rev == $1 and .site_config_rev == $1 and .config_error == null") == true &&
+     $(gwdb "SELECT rev FROM config") == "$1" ]]
+}
+# site_patch JSON changes the site, and sets $rev to its new config_rev.
+site_patch() {
+  api PATCH "/v1/sites/$site" "$1"
+  [[ $status == 200 ]] || fail "stage 5: PATCH site $1: $status $body"
+  rev=$(field .config_rev)
+}
+# outside_reach: from an address of the client that is not logged in, like a
+# device that is not, example.com resolves to its real address, kept in
+# $example_ip, and HTTPS to it works. The query must leave from that address
+# too: curl --interface does not move the system resolver's.
+outside_reach() {
+  example_ip=$(client dig +short -b 10.10.0.51 @10.10.0.1 example.com A | awk '/^[0-9.]+$/ {print; exit}')
+  [[ -n $example_ip && $example_ip != 10.10.0.1 ]] &&
+    client curl -s -m 5 -o /dev/null --interface 10.10.0.51 --resolve "example.com:443:$example_ip" https://example.com
+}
+tethering_blocked() { [[ $(gw nft list chain inet netaccess from_client) == *"ip ttl"* ]]; }
+# shared_ping: a ping from the logged-in client that left with TTL 63, as
+# from a device behind a phone's hotspot, gets an answer.
+shared_ping() { client ping -q -c 2 -W 2 -t 63 -I "$client_ip" 1.1.1.1 >/dev/null 2>&1; }
 # usage_plan NAME MINUTES IDLE_PAUSE_MINUTES creates a plan in usage mode, and sets $plan_id.
 usage_plan() {
   api POST /v1/plans "{\"name\": \"$1\", \"minutes\": $2, \"time_mode\": \"usage\", \"idle_pause_minutes\": $3, \"idle_threshold_kb_per_min\": 20}"
@@ -258,8 +285,9 @@ create_batch() {
 }
 
 # login_page IP CODE logs in from the client's address IP, and prints the page.
-login_page() { client curl -s -L --interface "$1" -d "code=$2" http://10.10.0.1/login; }
-login_status() { client curl -s -o /dev/null -w '%{http_code}' --interface "$1" -d "code=$2" http://10.10.0.1/login; }
+# The portal refuses a POST whose Origin is not its own (curl sends none).
+login_page() { client curl -s -L --interface "$1" -H 'Origin: http://10.10.0.1' -d "code=$2" http://10.10.0.1/login; }
+login_status() { client curl -s -o /dev/null -w '%{http_code}' --interface "$1" -H 'Origin: http://10.10.0.1' -d "code=$2" http://10.10.0.1/login; }
 logged_in() { client curl -s --interface "$1" http://10.10.0.1/ | grep -q "Ou konekte"; }
 
 # --init reaps the processes start_gateway detaches, so stop_gateway sees them end.
@@ -696,6 +724,95 @@ pass "stage 4 (6): a ticket of a minute in usage mode, used 30 s, paused, then u
 page=$(portal 1 http://10.10.0.1/)
 [[ $page == *"Ou konekte"* && $page != *"/pause"* ]] || fail "stage 4 (7): the page in continuous mode: $page"
 pass "stage 4 (7): in continuous mode the page has no Pause button"
+
+# Stage 5: config (section 3.3). The gateway applied its site's config when
+# it connected: the site's walled garden, empty, replaced the config file's.
+api GET "/v1/gateways/$g3"
+rev=$(field .site_config_rev)
+wait_until 10 config_applied "$rev" || fail "stage 5: the gateway does not have its site's config rev $rev: $body"
+config=$(gwdb "SELECT data FROM config")
+printf '%s' "$config" | jq -e '.plans[] | select(.name == "10 min itilizasyon" and .time_mode == "usage" and
+    .idle_pause_minutes == 5 and .idle_threshold_kb_per_min == 20)' >/dev/null ||
+  fail "stage 5 (6): the gateway's config lacks the plan in usage mode: $config"
+api PATCH "/v1/plans/$plan_id" '{"idle_pause_minutes": 7}'
+[[ $status == 200 ]] || fail "stage 5 (6): PATCH plan: $status $body"
+plan_changed() {
+  gwdb "SELECT data FROM config" | jq -e --arg id "$plan_id" '.plans[] | select(.id == $id and .idle_pause_minutes == 7)' >/dev/null
+}
+wait_until 10 plan_changed || fail "stage 5 (6): the plan's change did not reach the gateway within 10 s"
+pass "stage 5 (6): the plans reach the gateway in its config, with time_mode and idle_pause_minutes, and a plan's change within ${waited} s"
+
+# Stage 5 (1) and (2): while the client downloads (1 MB at 50 KB/s), the
+# walled garden gets example.com, and block_tethering goes off and on.
+outside_reach && fail "stage 5 (1): example.com works before login, out of the walled garden"
+docker exec -d "$gw" sh -c "ip netns exec client curl -s -o /dev/null -w '%{http_code} %{size_download}' --limit-rate 50k -m 60 \
+  --interface $client_ip 'https://speed.cloudflare.com/__down?bytes=1000000' >/tmp/download.out 2>&1; echo \" exit \$?\" >>/tmp/download.out"
+sleep 2
+start=$(date +%s)
+site_patch '{"walled_garden": ["example.com"]}'
+wait_until 15 outside_reach || fail "stage 5 (1): example.com is not reachable before login 15 s after the API added it to the walled garden"
+reached=$(($(date +%s) - start))
+wait_until 5 config_applied "$rev" || fail "stage 5 (1): the controller has no config.ack ok of rev $rev: $body"
+pass "stage 5 (1): ${reached} s after the API added example.com to the walled garden, a client not logged in reaches it, and the controller has the config.ack ok of rev $rev"
+
+tethering_blocked && ! shared_ping || fail "stage 5: with block_tethering on, a ping with TTL 63 gets through"
+site_patch '{"block_tethering": false}'
+wait_until 10 config_applied "$rev" || fail "stage 5: block_tethering off was not applied: $body"
+! tethering_blocked && shared_ping || fail "stage 5: with block_tethering off, a ping with TTL 63 is still blocked"
+site_patch '{"block_tethering": true}'
+wait_until 10 config_applied "$rev" || fail "stage 5: block_tethering on was not applied: $body"
+tethering_blocked && ! shared_ping || fail "stage 5: with block_tethering on again, a ping with TTL 63 gets through"
+pass "stage 5: block_tethering off lets a ping with TTL 63 (a shared connection) through, and on again blocks it"
+
+download_done() { [[ $(gw cat /tmp/download.out 2>/dev/null) == *exit* ]]; }
+wait_until 60 download_done || fail "stage 5 (2): the download did not end"
+out=$(gw cat /tmp/download.out)
+[[ $out == "200 1000000 exit 0" ]] || fail "stage 5 (2): the download during the changes: $out"
+session_active "${ten[8]}" || fail "stage 5 (2): the session of ${ten[8]} ended during the changes"
+pass "stage 5 (2): a client's download went on through the changes of walled garden and block_tethering ($out), and its session is still active"
+
+# Stage 5 (3): a config the gateway cannot apply. The API refuses such a
+# domain, so it goes into the database directly.
+before=$rev
+sql "UPDATE sites SET walled_garden = walled_garden || '{exa mple.org}'::text[] WHERE id = '$site'" >/dev/null
+site_patch '{"block_tethering": true}'
+refused() {
+  api GET "/v1/gateways/$g3"
+  [[ $(field .config_error) == 'walled_garden: invalid domain "exa mple.org"' && $(field .config_rev) == "$before" ]]
+}
+wait_until 10 refused || fail "stage 5 (3): the API does not show the gateway's refusal of rev $rev: $body"
+[[ $(gwdb "SELECT rev FROM config") == "$before" ]] || fail "stage 5 (3): the gateway saved the config it refused"
+outside_reach || fail "stage 5 (3): the gateway did not keep its previous walled garden"
+pass "stage 5 (3): a config with an invalid domain (rev $rev) gets config.ack ok:false; the gateway keeps rev $before, with example.com in its walled garden, and the API shows \"$(field .config_error)\""
+site_patch '{"walled_garden": ["example.com"]}'
+wait_until 10 config_applied "$rev" || fail "stage 5 (3): the corrected config, rev $rev, was not applied: $body"
+
+# Stage 5 (4) and (5): the config changes while the gateway is offline, and
+# the gateway restarts meanwhile.
+kept=$rev
+upstream nft add table ip e2e_block
+upstream nft add chain ip e2e_block forward '{ type filter hook forward priority 0; }'
+upstream nft add rule ip e2e_block forward ip daddr "$ctrl_ip" drop
+upstream nft add rule ip e2e_block forward ip saddr "$ctrl_ip" drop
+site_patch '{"walled_garden": [], "block_tethering": false}'
+stop_gateway
+start_gateway
+wait_until 10 logged_in "$client_ip" || fail "stage 5 (5): the session did not come back after the restart"
+[[ $(gwdb "SELECT rev FROM config") == "$kept" ]] || fail "stage 5 (5): after a restart without its controller, the gateway has config rev $(gwdb "SELECT rev FROM config"), want $kept"
+tethering_blocked || fail "stage 5 (5): after a restart without its controller, block_tethering is off"
+wait_until 10 outside_reach || fail "stage 5 (5): after a restart without its controller, example.com is out of the walled garden"
+pass "stage 5 (5): restarted without its controller, the gateway kept its last config (rev $kept): example.com in the walled garden, block_tethering on"
+open_ip=$example_ip
+upstream nft delete table ip e2e_block
+wait_until 120 config_applied "$rev" || fail "stage 5 (4): the config changed while the gateway was offline, rev $rev, is not applied 120 s after the controller is back: $body"
+reconnected=$waited
+! tethering_blocked || fail "stage 5 (4): block_tethering is still on"
+! outside_reach || fail "stage 5 (4): example.com still resolves to its address before login, out of the walled garden"
+client curl -s -m 5 -o /dev/null --interface 10.10.0.51 --resolve "example.com:443:$open_ip" https://example.com &&
+  fail "stage 5 (4): $open_ip, the address example.com had in the walled garden, is still open before login"
+pass "stage 5 (4): the config changed while the gateway was offline (rev $rev) was applied ${reconnected} s after the controller was back: example.com left the walled garden at once, block_tethering is off"
+site_patch '{"block_tethering": true}'
+wait_until 10 config_applied "$rev" || fail "stage 5: block_tethering on was not applied: $body"
 
 mark_gateway_log
 stop_gateway

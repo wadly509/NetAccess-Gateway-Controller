@@ -51,6 +51,26 @@ func TestRulesetTethering(t *testing.T) {
 	}
 }
 
+// The script of SetBlockTethering only replaces the rules of from_client,
+// the same as the ruleset's.
+func TestTetheringScript(t *testing.T) {
+	f := &Firewall{wan: "wan0", lan: "lan0", blockTethering: true}
+	script := f.render(tethering)
+	if !strings.HasPrefix(script, "flush chain inet netaccess from_client\n") || strings.Contains(script, "delete") ||
+		strings.Contains(script, "\tset ") {
+		t.Fatalf("script touches more than from_client:\n%s", script)
+	}
+	_, chain, _ := strings.Cut(f.renderRuleset(), "chain from_client {")
+	chain, _, _ = strings.Cut(chain, "\n\t}")
+	if !strings.Contains(script, chain) || !strings.Contains(chain, "ip ttl != { 63, 127 } drop") {
+		t.Fatalf("script:\n%s\nruleset's chain:%s", script, chain)
+	}
+	f.blockTethering = false
+	if strings.Contains(f.render(tethering), "ip ttl") {
+		t.Fatal("TTL rule present with block_tethering off")
+	}
+}
+
 func TestRulesetWANSSH(t *testing.T) {
 	f := &Firewall{wan: "wan0", lan: "lan0"}
 	const rule = `iifname "wan0" tcp dport 22 accept`

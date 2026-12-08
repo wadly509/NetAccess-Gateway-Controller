@@ -63,7 +63,9 @@ type Client struct {
 	// tickets stores the tickets of a tickets.sync, and the rev they bring
 	// the gateway to.
 	tickets func(protocol.TicketsSync) error
-	outbox  Outbox
+	// config applies a config.push, or says why it cannot.
+	config func(protocol.ConfigPush) error
+	outbox Outbox
 	// usage returns the totals of the active sessions.
 	usage        func() ([]protocol.SessionUsage, error)
 	replyTimeout time.Duration
@@ -76,10 +78,10 @@ type Client struct {
 // the gateway's clock, which only goes into messages: with a pin, connecting
 // does not depend on it.
 func NewClient(id store.Identity, version string, now func() time.Time, state func() protocol.Heartbeat,
-	revoked func() error, tickets func(protocol.TicketsSync) error, outbox Outbox,
+	revoked func() error, tickets func(protocol.TicketsSync) error, config func(protocol.ConfigPush) error, outbox Outbox,
 	usage func() ([]protocol.SessionUsage, error)) *Client {
 	return &Client{id: id, version: version, tls: TLSConfig(id.Pin, now), now: now, state: state,
-		revoked: revoked, tickets: tickets, outbox: outbox, usage: usage,
+		revoked: revoked, tickets: tickets, config: config, outbox: outbox, usage: usage,
 		replyTimeout: replyTimeout, slowRetry: slowRetry, outboxEvery: outboxEvery, usageEvery: usageEvery}
 }
 
@@ -259,6 +261,20 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 				usageTicks = usageTicker.C
 			case protocol.HeartbeatAck:
 				waiting = nil
+			case protocol.ConfigPush:
+				// A config the gateway cannot apply gets ok false; it keeps
+				// the previous one, and the connection goes on.
+				ack := protocol.ConfigAck{Rev: m.Rev, OK: true}
+				if err := c.config(m); err != nil {
+					ack.OK, ack.Error = false, err.Error()
+					log.Printf("controller: config rev %d refused: %v", m.Rev, err)
+				} else {
+					c.id.ConfigRev = m.Rev
+					log.Printf("controller: config rev %d applied", m.Rev)
+				}
+				if err := send(ctx, conn, ack); err != nil {
+					return err
+				}
 			case protocol.TicketsSync:
 				if err := c.tickets(m); err != nil {
 					return fmt.Errorf("storing the tickets of revs %d to %d: %w", m.FromRev, m.ToRev, err)

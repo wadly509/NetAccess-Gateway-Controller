@@ -44,7 +44,8 @@ func scanPlan(row pgx.Row) (Plan, error) {
 	return p, err
 }
 
-// CreatePlan creates a plan in the user's organization.
+// CreatePlan creates a plan in the user's organization. The config_rev of
+// every site goes up, as with UpdatePlan.
 func (s *Store) CreatePlan(ctx context.Context, user User, p Plan) (Plan, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -57,6 +58,10 @@ func (s *Store) CreatePlan(ctx context.Context, user User, p Plan) (Plan, error)
 		user.OrganizationID, p.Name, p.TimeMode, p.Minutes, p.IdlePauseMinutes, p.IdleThresholdKBPerMin,
 		p.DataMB, p.DownKbps, p.UpKbps, p.PriceHTG))
 	if err != nil {
+		return Plan{}, err
+	}
+	// config.push carries the plans.
+	if _, err := tx.Exec(ctx, `UPDATE sites SET config_rev = config_rev + 1 WHERE organization_id = $1::uuid`, user.OrganizationID); err != nil {
 		return Plan{}, err
 	}
 	if err := audit(ctx, tx, user, "plan.create", "plan:"+p.ID, p); err != nil {

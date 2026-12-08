@@ -409,7 +409,7 @@ func TestMigrateSessionUIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.Exec(`PRAGMA user_version = 1; DROP TABLE outbox;
+	if _, err := st.db.Exec(`PRAGMA user_version = 1; DROP TABLE outbox; DROP TABLE config;
 		ALTER TABLE sessions DROP COLUMN uid; ALTER TABLE sessions DROP COLUMN seconds;
 		INSERT INTO tickets (code, minutes, data_mb, down_kbps, up_kbps, created_at) VALUES ('A', 60, 0, 0, 0, 1);
 		INSERT INTO sessions (ticket_code, mac, ip, started_at) VALUES ('A', 'm', 'i', 1), ('A', 'm', 'i', 1)`); err != nil {
@@ -423,5 +423,38 @@ func TestMigrateSessionUIDs(t *testing.T) {
 	sessions, err := st.ActiveSessions()
 	if err != nil || len(sessions) != 2 || len(sessions[0].UID) != 36 || sessions[0].UID == sessions[1].UID {
 		t.Fatalf("sessions after the migration: %+v, %v", sessions, err)
+	}
+}
+
+func TestConfig(t *testing.T) {
+	st := open(t)
+	if _, err := st.Config(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Config before any = %v, want ErrNotFound", err)
+	}
+	if _, err := st.Adopt(identity); err != nil {
+		t.Fatal(err)
+	}
+	c := protocol.ConfigPush{Rev: 13, SiteName: "WiFi Delmas 33", WalledGarden: []string{"wikipedia.org"}, BlockTethering: true,
+		Plans: []protocol.Plan{{ID: "p1", Name: "3 è", TimeMode: protocol.TimeModeUsage, Minutes: 180, IdlePauseMinutes: 5}}}
+	if err := st.SaveConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Config()
+	if err != nil || got.Rev != 13 || got.SiteName != c.SiteName || len(got.WalledGarden) != 1 || !got.BlockTethering ||
+		len(got.Plans) != 1 || got.Plans[0] != c.Plans[0] {
+		t.Fatalf("Config = %+v, %v, want %+v", got, err, c)
+	}
+	if id, _ := st.Identity(); id.ConfigRev != 13 {
+		t.Fatalf("config_rev for hello = %d, want 13", id.ConfigRev)
+	}
+	// A new adoption forgets the previous controller's config.
+	if _, err := st.Adopt(identity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Config(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Config after a new adoption = %v, want ErrNotFound", err)
+	}
+	if id, _ := st.Identity(); id.ConfigRev != 0 {
+		t.Fatalf("config_rev after a new adoption = %d, want 0", id.ConfigRev)
 	}
 }

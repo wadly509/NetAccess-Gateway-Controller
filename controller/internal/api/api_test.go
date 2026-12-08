@@ -29,6 +29,7 @@ type fakeStore struct {
 	batches        map[string]string    // plan ID, by batch ID
 	printed        map[string]time.Time // first print, by batch ID
 	audit          []string             // actions
+	site           store.Site
 }
 
 type fakeGateway struct {
@@ -69,6 +70,20 @@ func (f *fakeStore) SessionUser(_ context.Context, tokenHash []byte, _ time.Time
 func (f *fakeStore) CreateSite(_ context.Context, user store.User, name string) (store.Site, error) {
 	f.audit = append(f.audit, "site.create")
 	return store.Site{ID: siteID, Name: name}, nil
+}
+
+func (f *fakeStore) UpdateSite(_ context.Context, _ store.User, id string, change func(*store.Site) error) (store.Site, error) {
+	if id != siteID {
+		return store.Site{}, store.ErrNotFound
+	}
+	site := f.site
+	if err := change(&site); err != nil {
+		return store.Site{}, err
+	}
+	site.ConfigRev++
+	f.site = site
+	f.audit = append(f.audit, "site.update")
+	return site, nil
 }
 
 func (f *fakeStore) AddGateway(_ context.Context, user store.User, site, name string, codeHash []byte, expires time.Time) (store.Gateway, error) {
@@ -195,11 +210,15 @@ type fakeHub struct {
 	online  map[string]bool
 	revoked []string
 	changed []string // sites whose tickets changed
+	configs []string // sites whose config changed
+	plans   int      // times the plans changed
 }
 
 func (h *fakeHub) Online(id string) bool        { return h.online[id] }
 func (h *fakeHub) Revoke(id string)             { h.revoked = append(h.revoked, id) }
 func (h *fakeHub) TicketsChanged(siteID string) { h.changed = append(h.changed, siteID) }
+func (h *fakeHub) ConfigChanged(siteID string)  { h.configs = append(h.configs, siteID) }
+func (h *fakeHub) PlansChanged()                { h.plans++ }
 
 const (
 	siteID = "0193a5c2-0000-7000-8000-00000000000a"
@@ -229,6 +248,7 @@ func newServerHub() (*Server, *fakeStore, *fakeHub) {
 		tickets:  map[string]*store.Ticket{},
 		batches:  map[string]string{},
 		printed:  map[string]time.Time{},
+		site:     store.Site{ID: siteID, Name: "WiFi Delmas 33", WalledGarden: []string{}, BlockTethering: true, ConfigRev: 1},
 	}
 	h := &fakeHub{Handler: http.NotFoundHandler(), online: map[string]bool{}}
 	return New(st, h, Controller{URL: "https://192.168.1.10", Pin: pin}), st, h

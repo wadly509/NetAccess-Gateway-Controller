@@ -23,6 +23,7 @@ type Store interface {
 	StartUserSession(ctx context.Context, userID string, tokenHash []byte, expires time.Time, ip string) error
 	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (store.User, error)
 	CreateSite(ctx context.Context, user store.User, name string) (store.Site, error)
+	UpdateSite(ctx context.Context, user store.User, id string, change func(*store.Site) error) (store.Site, error)
 	AddGateway(ctx context.Context, user store.User, siteID, name string, codeHash []byte, expires time.Time) (store.Gateway, error)
 	Gateway(ctx context.Context, organizationID, id string) (store.Gateway, error)
 	RevokeGateway(ctx context.Context, user store.User, id string, now time.Time) (store.Gateway, error)
@@ -49,6 +50,8 @@ type Hub interface {
 	Online(id string) bool
 	Revoke(id string)
 	TicketsChanged(siteID string)
+	ConfigChanged(siteID string)
+	PlansChanged()
 }
 
 const (
@@ -94,6 +97,7 @@ func New(st Store, h Hub, ctrl Controller) *Server {
 	s.mux.HandleFunc("POST /v1/logout", s.logout)
 	s.mux.HandleFunc("GET /v1/me", s.withUser(s.me, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/sites", s.withUser(s.createSite, "owner", "admin"))
+	s.mux.HandleFunc("PATCH /v1/sites/{id}", s.withUser(s.updateSite, "owner", "admin"))
 	s.mux.HandleFunc("POST /v1/sites/{id}/gateways", s.withUser(s.addGateway, "owner", "admin"))
 	s.mux.HandleFunc("GET /v1/gateways/{id}", s.withUser(s.gateway, "owner", "admin", "seller"))
 	s.mux.HandleFunc("POST /v1/gateways/{id}/revoke", s.withUser(s.revokeGateway, "owner", "admin"))

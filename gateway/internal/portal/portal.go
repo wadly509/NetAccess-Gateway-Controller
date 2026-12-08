@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"sync"
 	"time"
 
@@ -67,6 +68,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := addrPort.Addr().Unmap()
+	if r.Method == http.MethodPost && !s.sameOrigin(r) {
+		http.Error(w, "Demann sa a pa soti nan paj WiFi a.", http.StatusForbidden)
+		return
+	}
 	switch {
 	case r.URL.Path == "/" && r.Method == http.MethodGet:
 		s.render(w, r, ip, "")
@@ -84,6 +89,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// sameOrigin reports whether a POST comes from the portal's own page: its
+// Origin, or its Referer if it has no Origin, is http://<lan_ip>. A page of
+// another site must not log a device in, or pause it.
+func (s *Server) sameOrigin(r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return origin == "http://"+s.lanIP.String()
+	}
+	u, err := url.Parse(r.Header.Get("Referer"))
+	return err == nil && u.Scheme == "http" && u.Host == s.lanIP.String()
 }
 
 const msgFailed = "Gen yon pwoblèm. Eseye ankò."

@@ -65,9 +65,17 @@ func newServer() *Server {
 	return New(netip.MustParseAddr("10.10.0.1"), sessions, lookupMAC)
 }
 
+// do sends a request from the portal's own page.
 func do(s *Server, method, target, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	return doFrom(s, http.Header{"Origin": {"http://10.10.0.1"}}, method, target, body, cookies...)
+}
+
+func doFrom(s *Server, header http.Header, method, target, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, target, strings.NewReader(body))
 	r.RemoteAddr = "10.10.0.100:40000"
+	for k, v := range header {
+		r.Header[k] = v
+	}
 	if body != "" {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
@@ -272,5 +280,58 @@ func TestPausePastValidUntil(t *testing.T) {
 	if len(w.Result().Cookies()) != 0 || !strings.Contains(page, "Tikè sa a pa valid ankò.") || strings.Contains(page, "/continue") ||
 		!strings.Contains(page, `action="/login"`) {
 		t.Fatalf("Pause past valid_until: cookies %v, page:\n%s", w.Result().Cookies(), page)
+	}
+}
+
+// A POST must come from the portal's page: its Origin, or its Referer if it
+// has no Origin, is http://10.10.0.1. Another site cannot log a device in,
+// pause it or continue it.
+func TestPostOrigin(t *testing.T) {
+	code := url.Values{"code": {"ABCD2345"}}.Encode()
+	cookie := &http.Cookie{Name: codeCookie, Value: "ABCD2345"}
+	for _, c := range []struct {
+		name   string
+		header http.Header
+		want   int // of the login; 403 for all three if refused
+	}{
+		{"right Origin", http.Header{"Origin": {"http://10.10.0.1"}}, http.StatusSeeOther},
+		{"right Origin, other Referer", http.Header{"Origin": {"http://10.10.0.1"}, "Referer": {"http://evil.example/"}}, http.StatusSeeOther},
+		{"no Origin, right Referer", http.Header{"Referer": {"http://10.10.0.1/"}}, http.StatusSeeOther},
+		{"other Origin", http.Header{"Origin": {"http://evil.example"}}, http.StatusForbidden},
+		{"other Origin, right Referer", http.Header{"Origin": {"http://evil.example"}, "Referer": {"http://10.10.0.1/"}}, http.StatusForbidden},
+		{"Origin null", http.Header{"Origin": {"null"}}, http.StatusForbidden},
+		{"HTTPS Origin", http.Header{"Origin": {"https://10.10.0.1"}}, http.StatusForbidden},
+		{"Origin with another port", http.Header{"Origin": {"http://10.10.0.1:8080"}}, http.StatusForbidden},
+		{"no Origin, other Referer", http.Header{"Referer": {"http://evil.example/http://10.10.0.1/"}}, http.StatusForbidden},
+		{"no Origin, Referer of a subdomain", http.Header{"Referer": {"http://10.10.0.1.evil.example/"}}, http.StatusForbidden},
+		{"neither", http.Header{}, http.StatusForbidden},
+	} {
+		s := newServer()
+		f := s.sessions.(*fakeSessions)
+		f.usage = true
+		ip := netip.MustParseAddr("10.10.0.100")
+
+		if w := doFrom(s, c.header, http.MethodPost, "http://10.10.0.1/login", code); w.Code != c.want {
+			t.Errorf("%s: login %d, want %d", c.name, w.Code, c.want)
+		}
+		if c.want == http.StatusForbidden && (f.loggedIn[ip] || len(s.failures[ip]) != 0) {
+			t.Errorf("%s: the refused login logged in, or counted as a failure", c.name)
+		}
+
+		f.loggedIn[ip] = true
+		w := doFrom(s, c.header, http.MethodPost, "http://10.10.0.1/pause", "")
+		if refused := w.Code == http.StatusForbidden; refused != (c.want == http.StatusForbidden) || refused != f.loggedIn[ip] {
+			t.Errorf("%s: pause %d, still logged in %v", c.name, w.Code, f.loggedIn[ip])
+		}
+
+		delete(f.loggedIn, ip)
+		w = doFrom(s, c.header, http.MethodPost, "http://10.10.0.1/continue", "", cookie)
+		if w.Code != c.want || f.loggedIn[ip] != (c.want != http.StatusForbidden) {
+			t.Errorf("%s: continue %d, want %d; logged in %v", c.name, w.Code, c.want, f.loggedIn[ip])
+		}
+	}
+	// A GET needs neither.
+	if w := doFrom(newServer(), http.Header{}, http.MethodGet, "http://10.10.0.1/", ""); w.Code != http.StatusOK {
+		t.Fatalf("GET / without Origin or Referer: %d, want 200", w.Code)
 	}
 }
